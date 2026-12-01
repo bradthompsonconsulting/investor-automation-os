@@ -21,7 +21,7 @@ Jeff - Claude Code - (Claude Code, separate workspace) is Lead Program Engineer 
 
 Scotty - Claude Code - (Claude Code, separate workspace) is Program Engineer / Build Engineer, working under Jeff as lead engineer
 
-Bones - Codex ChatGPT - (Claude Code, separate workspace) is Build Engineer / Main Tester for Jeff and Scotty
+Bones - Codex ChatGPT - (Separate workspace) is Build Engineer / Main Tester for Jeff and Scotty
 
 Spock - Claude Chat - Lead Software Technical adviser / Walkthrough Tester and Test Simulator
 
