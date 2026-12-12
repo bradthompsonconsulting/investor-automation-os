@@ -294,7 +294,7 @@ const fullScriptTsx = readSrc('src/components/FullScriptDrawer.tsx');
   check('page renders "Other Useful Questions" as a real list (data-testid + <ul>)',
     /data-testid="other-useful-questions"/.test(sellerCallTsx), true);
   check('Other Useful Questions is populated from computeQuestionQueue, not re-derived',
-    /computeQuestionQueue\(readiness, known, board8\)/.test(sellerCallTsxNoComments), true);
+    /computeQuestionQueue\(newOfferReadiness, known, board8\)/.test(sellerCallTsxNoComments), true);
   check('Other Useful Questions renders every item as its own list entry (.map over otherUsefulQuestions)',
     /otherUsefulQuestions\.map/.test(sellerCallTsxNoComments), true);
 

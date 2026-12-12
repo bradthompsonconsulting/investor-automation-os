@@ -1,0 +1,17 @@
+{
+  "_comment": "S8-B30: B15-30 / INV-140 property-specific callback cancellation (Captain GO 2026-12-02; local candidate for Bones' exact-candidate review). TWO protected changes, chained AFTER S8-F8 from the bytes every earlier amendment leaves expected (b7e6b50 = the accepted base for these files); no addition; no write-count amendment. Every earlier amendment and the base manifest are unchanged.",
+  "candidate": "b15-30-cancel on 340c837 / cc84f17",
+  "changes": {
+    "netlify/functions/lib/write-note-guard.ts": {
+      "from": "98105b4dfd715285cb4bc730a2dc3f599425cd317a5ddccd3c639cf379237731",
+      "to": "a1e32d093558e11d88d646446838be3afeb729dc4df1d11a09b0ee336fa755a1",
+      "reason": "Declares the one new ledger note (lib/callback-cancel-note.ts, 'IAOS SELLER CALL CALLBACK CANCELLED') to the guard's parser list, placed before parseDealCalculationNote; only the guard's common checks apply (operator; the opportunity belongs to this contact). No other change."
+    },
+    "netlify/functions/lib/production-write-scope.ts": {
+      "from": "bc32ec6066b024f18ca1fbd36b9bbf811dac9e347ccda24c2efd93c777be79ba",
+      "to": "44f3525ab9a352a45bcb0d7fad80bfdaff501fffec4f7a324fc94462d2e056b2",
+      "reason": "Classifies that parser as REFUSED in Production (allow: null), as every parser must be classified (test-production-write-scope). Production permissions are otherwise unchanged."
+    }
+  },
+  "additions": {}
+}

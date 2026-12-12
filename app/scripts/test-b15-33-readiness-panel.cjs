@@ -167,7 +167,9 @@ async function main() {
     if (!wait) return;
     if (deal) await page.getByRole('button', { name: deal }).click({ timeout: 60000 });
     await page.getByTestId('readiness-human-action-panel').waitFor({ timeout: 60000 });
-    await until(page, async () => (await page.getByTestId('seller-price-position-input').count()) === 1, 'page loaded', 60000);
+    // Captain walkthrough 2026-11-30: the Deal tools price box is gone; "loaded" = the Seller price card's one-click
+    // refusal is present and enabled (it is disabled while the selected seller loads).
+    await until(page, async () => (await page.getByTestId('record-seller-price-refused').count()) === 1 && await page.getByTestId('record-seller-price-refused').isEnabled(), 'page loaded', 60000);
     await page.waitForTimeout(250);
   };
   const toggle = async (page) => { await page.getByTestId('readiness-human-action-panel').locator('summary').click(); await page.waitForTimeout(150); };
@@ -236,8 +238,10 @@ async function main() {
         await go(page, k);
         const p0 = await panel(page);
         if (close) await toggle(page);
-        await page.getByTestId('seller-price-position-input').fill('205000');
-        await page.getByTestId('seller-price-position-panel').click({ position: { x: 5, y: 5 } });
+        // Captain 2026-11-30: the price is changed where it is entered (Price expectations, Confirm & Next).
+        await page.getByTestId('sc-nav-price').click();
+        await page.getByTestId('sc-field-price-amount').fill('205000');
+        await page.getByTestId('sc-next').click();
         await until(page, async () => (await panel(page)).summary === STALE_SUMMARY, 'stale summary');
         await page.waitForTimeout(400);
         const p1 = await panel(page);

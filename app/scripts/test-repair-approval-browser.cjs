@@ -35,7 +35,7 @@ const APP = path.resolve(__dirname, '..');
 const HARNESS = path.join(APP, 'scripts', 'harness', 'repair-approval');
 const ENABLED_CONFIG = path.join(HARNESS, 'enabled-config.ts');
 /** Literal check() call-site count in this file, never back-filled from a run. */
-const FLOOR = 81;
+const FLOOR = 99;
 let checks = 0; let failures = 0;
 function check(name, ok, detail) {
   checks += 1; if (!ok) failures += 1;
@@ -63,6 +63,9 @@ const cfgShim = {
   REPAIR_APPROVAL_CONFIG: Object.freeze({ ...realCfg.REPAIR_APPROVAL_CONFIG, enabled: true, approvalFieldId: Object.freeze({ test: APPROVAL_FIELD, production: realCfg.REPAIR_APPROVAL_FIELD_NOT_PROVISIONED }), verifyPassDelayMs: 40 }),
   REPAIR_APPROVAL_FIELD_NOT_PROVISIONED: realCfg.REPAIR_APPROVAL_FIELD_NOT_PROVISIONED,
   REPAIR_APPROVAL_DISABLED: realCfg.REPAIR_APPROVAL_DISABLED,
+  // Bones R3 ACCEPT: the ownership window, the REAL function on whichever config this test has selected.
+  REPAIR_OWNER_WINDOW_FLOOR_MS: realCfg.REPAIR_OWNER_WINDOW_FLOOR_MS,
+  repairOwnerWindowMs: (config) => realCfg.repairOwnerWindowMs(config === undefined ? cfgShim.REPAIR_APPROVAL_CONFIG : config),
   // The REAL predicate, evaluated on this test's enabled config unless another is given.
   repairApprovalActiveFor: (env, config) => (typeof realCfg.repairApprovalActiveFor === 'function' ? realCfg.repairApprovalActiveFor(env, config === undefined ? cfgShim.REPAIR_APPROVAL_CONFIG : config) : false),
 };
@@ -137,7 +140,7 @@ function ghlFake() {
       : p[0] === 'opportunities' && m === 'GET' ? 'oppGet' : p[0] === 'opportunities' && m === 'PUT' ? 'oppPut' : 'other';
     nth[kind] = (nth[kind] || 0) + 1;
     const rule = rules.find((x) => x.kind === kind && (x.n === undefined || x.n === nth[kind])); if (rule) rules = rules.filter((x) => x !== rule);
-    log.push({ kind, method: m, path: url.pathname });
+    log.push({ kind, method: m, path: url.pathname, body: raw });
     if (rule && rule.hold) await rule.hold;
     const send = (s, o) => { res.writeHead(s, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
     let body = null; try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
@@ -145,7 +148,7 @@ function ghlFake() {
     if (kind === 'oppGet') { const o = opps.get(p[1]); return o ? send(200, { opportunity: JSON.parse(JSON.stringify(o)) }) : send(404, {}); }
     if (kind === 'oppPut') {
       const o = opps.get(p[1]);
-      if (o && body && Array.isArray(body.customFields)) for (const f of body.customFields) o.customFields = o.customFields.filter((e) => e.id !== f.id).concat([{ id: f.id, fieldValue: f.field_value }]);
+      if (o && body && Array.isArray(body.customFields) && !(rule && rule.noApply)) for (const f of body.customFields) o.customFields = o.customFields.filter((e) => e.id !== f.id).concat([{ id: f.id, fieldValue: f.field_value }]);
       return send(rule && rule.status ? rule.status : 200, { opportunity: o });
     }
     if (kind === 'notePost') {
@@ -173,6 +176,7 @@ async function main() {
 
   const saveHandler = require('../netlify/functions/repair-approval-save.ts').handler;
   const statusHandler = require('../netlify/functions/repair-approval-status.ts').handler;
+  const recheckHandler = require('../netlify/functions/repair-approval-recheck.ts').handler;   // Bones R3 ACCEPT: Check again
   const { issueAppSession } = require('../netlify/functions/lib/app-write-auth.ts');
   const { issueReadSession, appReadConfig } = require('../netlify/functions/lib/app-read-auth.ts');
   const { getConfig, projectRuntimeConfig } = require('../shared/ghl-config.ts');
@@ -185,6 +189,13 @@ async function main() {
   const config = getConfig('test'); const LOC = config.locationId; const F_EST = config.opportunityFacts.repairs;
   const ROWS = OM.OPERATOR_ROWS.length;
   const NEEDS_REVIEW = BA.READER_TEXT.needsReview; const NOT_VERIFIED = BA.READER_TEXT.notVerified;
+  /* Bones R3 ACCEPT wording: the save still owns the operation (ADMITTED / NOTED within the window) -> Saving; handed off
+     -> Verification pending (with Check again). Needs review only after an expired ADMITTED or an established HELD. */
+  const SAVING = BA.READER_TEXT.saving; const PENDING = BA.READER_TEXT.pendingVerification;
+  /* The handlers run in THIS process and read Date.now per request: shifting it puts a request after every ownership
+     window (admittedAt + 110 s) without touching any record. */
+  const realDateNow = Date.now;
+  const afterWindow = async (fn) => { Date.now = () => realDateNow() + BA.OWNER_WINDOW_FLOOR_MS + 1_000; try { return await fn(); } finally { Date.now = realDateNow; } };
 
   let n = 0;
   const fixture = () => {
@@ -239,6 +250,9 @@ async function main() {
   await legacyServer.listen();
   const legacyBase = legacyServer.resolvedUrls.local[0].replace(/\/$/, '');
   const legacyWrites = []; let legacyHold = null;
+  /* Repairs approval (Jess D1/D6, 2026-11-20): the legacy Approve, after a CONFIRMED total, appends the deal-and-amount
+     approval note to the deal's contact. Recorded here apart from legacyWrites (which stays the repair-total writes). */
+  const legacyNotes = [];
   const browser = await chromium.launch();
   const pageErrors = [];
   const seenBodies = [];
@@ -270,7 +284,7 @@ async function main() {
       // B15-22: the ARV workspace's approved-ARV-on-record line reads the contact's notes (GET, read-only).
       const nl = p.match(/^\/contacts\/([^/?]+)\/notes$/);
       if (nl && ghl.contacts.has(nl[1]) && req.method() === 'GET') return fulfill(200, { notes: (ghl.notes.get(nl[1]) || []).map((x) => ({ id: x.id, body: x.body, dateAdded: x.dateAdded || '' })) });
-      if (/^\/locations\/[^/]+\/customFields$/.test(p)) return fulfill(200, { customFields: [] }); // field definitions (labels only)
+      if (/^\/locations\/[^/]+\/customFields(\?model=opportunity)?$/.test(p)) return fulfill(200, { customFields: [] }); // field definitions (labels only)
       const o = p.match(/^\/opportunities\/([^/?]+)$/); // the legacy save's readback
       if (o && ghl.opps.has(o[1])) return fulfill(200, { opportunity: JSON.parse(JSON.stringify(ghl.opps.get(o[1]))) });
       unmodeled.push(`ghl-proxy ${p}`); return fulfill(404, { error: 'fixture does not model this path' });
@@ -278,14 +292,20 @@ async function main() {
     if (fn === 'ghl-opportunities') return fulfill(200, pipelineFor());
     if (fn === 'ghl-underwriting-policy') return fulfill(200, { values: [] });
     if (fn === 'ghl-write' && method === 'POST') { // the legacy repair-total write, as ghl-write's opportunity.repairs applies it
-      const b = JSON.parse(req.postData() || '{}'); const w = { op: b.operation, targetId: b.targetId, value: b.args && b.args.value }; legacyWrites.push(w);
+      const b = JSON.parse(req.postData() || '{}');
+      if (b.operation === 'note.create') { // the approval note after a confirmed total (stored where the page reads notes)
+        legacyNotes.push({ contact: b.targetId, body: String(b.args && b.args.body), after: legacyWrites.length });
+        const list = ghl.notes.get(b.targetId) || []; list.push({ id: `approval-${legacyNotes.length}`, body: String(b.args && b.args.body), dateAdded: new Date().toISOString() }); ghl.notes.set(b.targetId, list);
+        return fulfill(200, { confirmed: true, note: { id: `approval-${legacyNotes.length}` } });
+      }
+      const w = { op: b.operation, targetId: b.targetId, value: b.args && b.args.value }; legacyWrites.push(w);
       if (legacyHold) await legacyHold.promise;
       const o = ghl.opps.get(b.targetId);
       if (b.operation !== 'opportunity.repairs' || !o) return fulfill(400, { outcome: 'not_sent', error: 'fixture models opportunity.repairs only' });
       o.customFields = o.customFields.filter((f) => f.id !== F_EST).concat([{ id: F_EST, fieldValue: w.value }]);
       return fulfill(200, { confirmed: true });
     }
-    if (fn === 'repair-approval-save' || fn === 'repair-approval-status') {
+    if (fn === 'repair-approval-save' || fn === 'repair-approval-status' || fn === 'repair-approval-recheck') {
       const h = await req.allHeaders();
       const headers = {};
       if (h.authorization) headers.authorization = h.authorization;
@@ -299,7 +319,8 @@ async function main() {
       if (fn === 'repair-approval-status' && statusUnconfigured) {
         const saved = process.env.IAOS_REPAIR_AUTHORITY_TOKEN; delete process.env.IAOS_REPAIR_AUTHORITY_TOKEN;
         try { r = await statusHandler(event); } finally { process.env.IAOS_REPAIR_AUTHORITY_TOKEN = saved; }
-      } else r = await (fn === 'repair-approval-save' ? saveHandler(event, { getRemainingTimeInMillis: () => 60_000 }) : statusHandler(event)); // the save reads its runtime budget (deadline r3 §2)
+      } else r = await (fn === 'repair-approval-save' ? saveHandler(event, { getRemainingTimeInMillis: () => 60_000 })
+        : fn === 'repair-approval-recheck' ? recheckHandler(event, { getRemainingTimeInMillis: () => 60_000 }) : statusHandler(event)); // the save and Check again read their runtime budget
       if (fn === 'repair-approval-save' && saveReplyHolds.length) { const g = saveReplyHolds.shift(); await g.promise; }
       call.status = r.statusCode; try { const b = JSON.parse(r.body); call.outcome = b.outcome; call.kind = b.kind; call.code = b.code; } catch { /* not JSON */ }
       if (fn === 'repair-approval-status' && statusHolds.length) { const g = statusHolds.shift(); await g.promise; }
@@ -358,8 +379,15 @@ async function main() {
       const btn = T('repair-approval-approve');
       check('I1 nothing answered: Approve is disabled and the provisional headline is shown', (await btn.isDisabled()) && (await text(T('repair-approval-incomplete'))) === PROVISIONAL_HEADLINE);
       for (let i = 0; i < ROWS - 1; i++) await pick(page, i, 'Good');
+      await settle(page);
+      /* Captain 2026-11-21 (Brad's acceptance case) supersedes "six of seven stays disabled": untouched "Not asked" rows
+         stay unknown and out of the total, and the estimate may be approved as it stands. Nothing is clicked here. */
+      check('I2 six of seven rows answered, the seventh untouched: Approve ENABLED, no provisional headline, "1 row is Not asked -- unknown, not in this total."; nothing sent',
+        !(await btn.isDisabled()) && (await T('repair-approval-incomplete').count()) === 0 && (await text(T('repair-approval-not-asked'))) === '1 row is Not asked -- unknown, not in this total.' && saves().length === 0);
+      await pick(page, ROWS - 1, 'Repair'); await page.getByPlaceholder('Known amount').nth(ROWS - 1).fill(''); await settle(page);
       await btn.click({ force: true }).catch(() => {}); await settle(page);
-      check('I2 six of seven rows answered: still disabled, still provisional; a forced click sends no save request', (await btn.isDisabled()) && (await T('repair-approval-incomplete').count()) === 1 && saves().length === 0);
+      check('I2b a row whose condition was chosen and its amount then cleared still BLOCKS (unresolved, never quietly unknown): disabled, provisional headline; a forced click sends nothing',
+        (await btn.isDisabled()) && (await text(T('repair-approval-incomplete'))) === PROVISIONAL_HEADLINE && saves().length === 0);
       await pick(page, ROWS - 1, 'Good');
       check('I3 the seventh answer completes the estimate: Approve enabled, headline gone', !(await btn.isDisabled()) && (await T('repair-approval-incomplete').count()) === 0);
       await context.close();
@@ -407,14 +435,18 @@ async function main() {
       await completeEstimate(page);
       ghl.reset(); ghl.script([{ kind: 'notePost', status: 500 }]);
       await T('repair-approval-approve').click();
-      const ok = await waitText(T('repair-approval-result'), NEEDS_REVIEW);
-      check('B1 an uncertain note write: result is "Repair save needs review. Do not retry this approval."', ok && (await text(T('repair-approval-result'))) === NEEDS_REVIEW);
-      await waitText(T('repair-approval-status'), NEEDS_REVIEW);
-      check('B2 status needs review; Approve disabled; no retry was sent', (await text(T('repair-approval-status'))) === NEEDS_REVIEW && (await T('repair-approval-approve').isDisabled()) && saves().length === 1 && stored(fx).state === 'ADMITTED');
+      const ok = await waitText(T('repair-approval-result'), SAVING);
+      check('B1 an uncertain note write (no note id established): result is "Saving repair estimate…" while the save owns it (Bones R3 ACCEPT)', ok && (await text(T('repair-approval-result'))) === SAVING);
+      await waitText(T('repair-approval-status'), SAVING);
+      check('B2 status "Saving repair estimate…"; Approve disabled; Check again hidden; no retry was sent', (await text(T('repair-approval-status'))) === SAVING && (await T('repair-approval-approve').isDisabled()) && (await T('repair-approval-check-again').count()) === 0 && saves().length === 1 && stored(fx).state === 'ADMITTED');
       await context.close();
       const v2 = await open(fx); await completeEstimate(v2.page); await settle(v2.page);
-      check('B3 a fresh page for the blocked deal: needs review on load, Approve disabled even with a complete estimate; nothing sent', (await text(v2.T('repair-approval-status'))) === NEEDS_REVIEW && (await v2.T('repair-approval-approve').isDisabled()) && saves().length === 1);
+      check('B3 a fresh page for the blocked deal: "Saving repair estimate…" on load (still within its window), Approve disabled even with a complete estimate; nothing sent', (await text(v2.T('repair-approval-status'))) === SAVING && (await v2.T('repair-approval-approve').isDisabled()) && saves().length === 1);
       await v2.context.close();
+      const v3 = await afterWindow(async () => { const v = await open(fx); await waitText(v.T('repair-approval-status'), NEEDS_REVIEW); await settle(v.page); return v; });
+      check('B3b after the ownership window (no note id was ever recorded): "Repair save needs review. Do not retry this approval." on load; no Check again; Approve disabled (R3 ruling case 1)',
+        (await text(v3.T('repair-approval-status'))) === NEEDS_REVIEW && (await v3.T('repair-approval-check-again').count()) === 0 && (await v3.T('repair-approval-approve').isDisabled()) && saves().length === 1);
+      await v3.context.close();
     }
 
     // ------------------- pending verification pass, and a second viewer mid-save ---
@@ -425,7 +457,7 @@ async function main() {
       await page.getByText('Saving the repair approval to this deal').waitFor();
       for (let i = 0; i < 50 && ghl.log.filter((e) => e.kind === 'oppPut').length === 0; i++) await settle(page, 100);
       const other = await open(fx); await settle(other.page);
-      check('P1 OBSERVED (D-2): a second viewer during the outstanding save sees the module\'s needs-review text (ADMITTED reads as needs review, not "pending") and cannot submit', (await text(other.T('repair-approval-status'))) === NEEDS_REVIEW && (await other.T('repair-approval-approve').isDisabled()));
+      check('P1 a second viewer during the outstanding save sees "Saving repair estimate…" (the save still owns it; Bones R3 ACCEPT), no Check again, and cannot submit', (await text(other.T('repair-approval-status'))) === SAVING && (await other.T('repair-approval-check-again').count()) === 0 && (await other.T('repair-approval-approve').isDisabled()));
       hold.open();
       const ok = await waitText(T('repair-approval-result'), /^Recorded repair approval — checked as of /);
       check('P2 a pending first verification pass (note 404 once) then verified on the next pass', ok && ghl.log.filter((e) => e.kind === 'noteGet').length >= 2 && stored(fx).state === 'COMPLETED');
@@ -521,7 +553,7 @@ async function main() {
       await page.evaluate(() => window.__iaosNavigate('/elsewhere')); await page.getByTestId('elsewhere').waitFor();
       await page.evaluate((c) => window.__iaosNavigate(`/contacts/${c}/underwriting`), fx.contact);
       await T('repair-approval-approve').waitFor(); await settle(page);
-      check('N1 back on the deal while the first save is still open: needs review on remount, Approve disabled, the saving line gone', (await text(T('repair-approval-status'))) === NEEDS_REVIEW && (await T('repair-approval-approve').isDisabled()) && (await page.getByText('Saving the repair approval').count()) === 0);
+      check('N1 back on the deal while the first save is still open: "Saving repair estimate…" on remount (its own fresh read), Approve disabled, the old saving line gone', (await text(T('repair-approval-status'))) === SAVING && (await T('repair-approval-approve').isDisabled()) && (await page.getByText('Saving the repair approval').count()) === 0);
       await completeEstimate(page); await settle(page);
       check('N2 remount with a complete estimate still cannot submit: one save request in total', (await T('repair-approval-approve').isDisabled()) && saves().length === 1);
       hold.open();
@@ -581,8 +613,10 @@ async function main() {
       const v = await open(fx); await waitText(v.T('repair-approval-recorded-total'), /Recorded repair total/); await settle(v.page);
       check('DF1 a fresh visit with no edits: the recorded total is shown and no draft notice', (await text(v.T('repair-approval-recorded-total'))) === recordedLine(total) && (await v.T('repair-approval-draft-notice').count()) === 0);
       await pick(v.page, 0, 'Repair'); for (let i = 1; i < ROWS - 1; i++) await pick(v.page, i, 'Good'); await settle(v.page);
-      check('DI1 an incomplete draft at the recorded total (six of seven rows): "Current edits have not been approved."',
-        (await shownTotal(v.page)) === total && (await v.T('repair-approval-incomplete').count()) === 1 && (await text(v.T('repair-approval-draft-notice'))) === EDITS_NOT_APPROVED);
+      /* Captain 2026-11-21: six of seven with the seventh untouched is approvable, so at the recorded total it reads like
+         any other same-total draft ("not checked"), never as approved and never as blocked. */
+      check('DI1 a draft at the recorded total with one row untouched (six of seven): approvable, "Current edits have not been checked against the recorded approval."',
+        (await shownTotal(v.page)) === total && (await v.T('repair-approval-incomplete').count()) === 0 && (await text(v.T('repair-approval-draft-notice'))) === EDITS_NOT_CHECKED);
       await completeEstimate(v.page); await settle(v.page);
       check('DF2 LIMITATION (disclosed): the same answers re-entered on a later visit cannot be compared with the recorded answers -- "have not been checked against the recorded approval", never a match claim',
         (await shownTotal(v.page)) === total && (await text(v.T('repair-approval-draft-notice'))) === EDITS_NOT_CHECKED);
@@ -666,14 +700,14 @@ async function main() {
       await goDeal(page, fxB); await page.waitForURL(new RegExp(fxB.contact)); await settle(page, 600);
       await goDeal(page, fxA); await page.waitForURL(new RegExp(fxA.contact)); await settle(page, 800);
       const back = await leaks(T, page);
-      check('NAV5 A->B->A while the first A save is open: the new A visit shows its own fresh read (needs review: ADMITTED), not the old save\'s saving state', back.status === NEEDS_REVIEW && back.saving === 0 && back.result === null, back);
+      check('NAV5 A->B->A while the first A save is open: the new A visit shows its own fresh read ("Saving repair estimate…": ADMITTED, still owned), not the old save\'s saving line or result', back.status === SAVING && back.saving === 0 && back.result === null, back);
       const aReads = calls.filter((c) => c.fn === 'repair-approval-status' && c.opp === fxA.opp).length;
       hold.open();
       for (let i = 0; i < 60 && !(stored(fxA) && stored(fxA).state === 'COMPLETED'); i++) await settle(page, 100);
       await settle(page, 800);
       const after = await leaks(T, page);
       check('NAV6 the old A operation completing does not pass on the revisit merely because the id matches again: no result text and no status request from it',
-        stored(fxA).state === 'COMPLETED' && after.result === null && after.saving === 0 && after.status === NEEDS_REVIEW && calls.filter((c) => c.fn === 'repair-approval-status' && c.opp === fxA.opp).length === aReads, { after, aReads });
+        stored(fxA).state === 'COMPLETED' && after.result === null && after.saving === 0 && after.status === SAVING && calls.filter((c) => c.fn === 'repair-approval-status' && c.opp === fxA.opp).length === aReads, { after, aReads });
       await goDeal(page, fxB); await page.waitForURL(new RegExp(fxB.contact)); await settle(page, 400);
       await goDeal(page, fxA); await page.waitForURL(new RegExp(fxA.contact)); await settle(page, 800);
       check('NAV7 the next A visit reads checked (its own fresh read); exactly one save was ever sent', /^Recorded repair approval — checked as of /.test(await text(T('repair-approval-status'))) && saves().length === 1);
@@ -795,7 +829,167 @@ async function main() {
       await settle(page, 1200);
       check('LG7 legacy same-deal save still works: "Repair total saved", GHL holds it, and the re-read keeps this deal\'s answers',
         saved && oppValue(fxA, F_EST) === totalA2 && (await unanswered(page)) === 0);
+      { const { parseRepairApprovalNote } = require(path.join(APP, 'src/lib/repair-approval-ledger.ts'));
+        const parsed = legacyNotes.map((n) => ({ contact: n.contact, after: n.after, p: parseRepairApprovalNote(n.body) }));
+        const confirmedA = legacyWrites.filter((w) => w.targetId === fxA.opp);
+        check('LG8 each confirmed legacy save appended exactly ONE approval note, to that deal\'s contact, for that deal and the saved amount, after its total (underwriting_approve)',
+          parsed.length === legacyWrites.length && parsed.every((n, i) => n.p && n.p.kind === 'underwriting_approve' && n.after === i + 1 && n.p.opportunityId === legacyWrites[i].targetId && n.p.amount === legacyWrites[i].value
+            && n.contact === (legacyWrites[i].targetId === fxA.opp ? fxA.contact : fxB.contact)) && confirmedA.length >= 2,
+          { parsed, legacyWrites }); }
       await context.close();
+    }
+
+    // ------------- Brad's acceptance case (Captain 2026-11-21): untouched rows stay "Not asked"; ONE explicit approval ---
+    { const LEDGER = require(path.join(APP, 'src/lib/repair-approval-ledger.ts'));
+      /** What Seller Call reads for this deal: the ONE shared rule on the deal's GHL value and the contact's notes. */
+      const IA = require(path.join(APP, 'netlify/functions/lib/repair-approval-integration.ts'));
+      /* Seller Call as the page computes it (Bones R3 ACCEPT): the SAME status read Underwriting shows, mapped by
+         repairAuthorityVerdict, into the shared rule. Server readiness: the actual acceptance path's authority. */
+      const statusOf = async (fx) => { const r = await statusHandler({ httpMethod: 'GET', headers: { cookie: readCookie() }, queryStringParameters: { opportunityId: fx.opp } }); try { return JSON.parse(r.body); } catch { return null; } };
+      const ruleWith = (fx, authority) => { const v = oppValue(fx, F_EST);
+        return LEDGER.repairApprovalState({ opportunityId: fx.opp, contactId: fx.contact, oppRepairs: v === undefined || v === null || v === '' ? null : Number(v), seedRepairs: null, notes: ghl.notes.get(fx.contact) || [], authority }); };
+      const surfaces = async (fx) => { const st = await statusOf(fx); const sc = ruleWith(fx, LEDGER.repairAuthorityVerdict(st)); const sv = ruleWith(fx, await IA.serverRepairAuthority(fx.opp));
+        return { uw: st && st.kind, uwTotal: st && st.total, seller: sc.kind, sellerStage: sc.stage ?? null, sellerAmount: sc.amount ?? null, server: sv.kind, serverStage: sv.stage ?? null, serverAmount: sv.amount ?? null }; };
+      const sellerCall = (fx) => { const v = oppValue(fx, F_EST);
+        return LEDGER.repairApprovalState({ opportunityId: fx.opp, contactId: fx.contact, oppRepairs: v === undefined || v === null || v === '' ? null : Number(v), seedRepairs: null, notes: ghl.notes.get(fx.contact) || [] }); };
+      const evidenceLines = (fx) => (ghl.notes.get(fx.contact) || []).map((x) => x.body).filter((b) => /^IAOS REPAIR APPROVAL EVIDENCE — iaos-repair-approval-evidence-v1\n/.test(b || ''));
+      const misc = (page, v) => page.getByTestId('repair-misc-amount').fill(v);
+      const roofNotAsked = (page) => page.getByTestId('repair-unanswered-roof').count().then((c) => c === 1);
+      const approveOnce = async (page, T) => { const before = saves().length; await T('repair-approval-approve').click({ timeout: 5000 }).catch(() => {}); const ok = await waitText(T('repair-approval-result'), /./, 20000); return { ok, sent: saves().length - before, text: await text(T('repair-approval-result')) }; };
+
+      // AC1-AC5: Brad's screenshot -- Miscellaneous $5,000, Roof "Not asked", every other row Good ($0)
+      { const fx = fixture(); calls.length = 0; const { page, context, T } = await open(fx);
+        for (let i = 1; i < ROWS; i++) await pick(page, i, 'Good');
+        await misc(page, '5000'); await settle(page);
+        check('AC1 Misc $5,000 + Roof "Not asked" + every other row Good: the total is $5,000, Roof still says Not asked (unknown, not in the total), and Approve is ENABLED',
+          (await shownTotal(page)) === 5000 && (await roofNotAsked(page)) && (await unanswered(page)) === 1 && !(await T('repair-approval-approve').isDisabled()), { total: await shownTotal(page), unanswered: await unanswered(page) });
+        const r = await approveOnce(page, T);
+        await waitText(T('repair-approval-status'), CHECKED_EXACT);
+        const a = stored(fx);
+        check('AC2 ONE click sends ONE save; it verifies ("checked"); GHL holds $5,000 and the approval id; one evidence note; the authority record is COMPLETED',
+          r.sent === 1 && /^Recorded repair approval — checked as of /.test(r.text || '') && Number(oppValue(fx, F_EST)) === 5000 && a && a.state === 'COMPLETED' && oppValue(fx, APPROVAL_FIELD) === a.op.opId && notesOf(fx) === 1, { r, ghl: oppValue(fx, F_EST), state: a && a.state, notes: notesOf(fx) });
+        const ev = evidenceLines(fx);
+        check('AC3 the evidence note is honest about the unanswered row: "Total: 5000" and "Complete: false" (the estimate was approved with Roof not asked)',
+          ev.length === 1 && /\nTotal: 5000\n/.test(ev[0]) && /\nComplete: false\n/.test(ev[0]), ev);
+        await context.close();
+        calls.length = 0; const v = await open(fx); await waitText(v.T('repair-approval-status'), CHECKED_EXACT); await settle(v.page);
+        check('AC4 reopening the same deal: "checked", "Recorded repair total: $5,000.", and Roof (with every row: answers are never stored) still says Not asked; nothing sent on reopen',
+          CHECKED_EXACT.test(await text(v.T('repair-approval-status'))) && (await text(v.T('repair-approval-recorded-total'))) === recordedLine(5000) && (await roofNotAsked(v.page)) && (await unanswered(v.page)) === ROWS && saves().length === 0,
+          { status: await text(v.T('repair-approval-status')), recorded: await text(v.T('repair-approval-recorded-total')), unanswered: await unanswered(v.page) });
+        await v.context.close();
+        const sc = sellerCall(fx);
+        check('AC5 Seller Call\'s shared repairs rule on that deal reads APPROVED at $5,000 (the evidence note is recognised)', sc.kind === 'approved' && sc.amount === 5000, sc);
+      }
+
+      // AC6: Miscellaneous is the ONLY answered row
+      { const fx = fixture(); calls.length = 0; const { page, context, T } = await open(fx);
+        await misc(page, '5000'); await settle(page);
+        const enabled = !(await T('repair-approval-approve').isDisabled()); const un = await unanswered(page);
+        const r = await approveOnce(page, T);
+        await context.close();
+        calls.length = 0; const v = await open(fx); await waitText(v.T('repair-approval-status'), CHECKED_EXACT); await settle(v.page);
+        const sc = sellerCall(fx);
+        check('AC6 Misc $5,000 as the ONLY answer (all 7 rows Not asked): Approve enabled; one save verifies; GHL $5,000; reopened: checked $5,000, every row Not asked; Seller Call reads approved $5,000',
+          enabled && un === ROWS && r.sent === 1 && /^Recorded repair approval — checked as of /.test(r.text || '') && Number(oppValue(fx, F_EST)) === 5000
+            && (await text(v.T('repair-approval-recorded-total'))) === recordedLine(5000) && (await unanswered(v.page)) === ROWS && sc.kind === 'approved' && sc.amount === 5000,
+          { enabled, un, r, ghl: oppValue(fx, F_EST), sc });
+        await v.context.close();
+      }
+
+      // AC7: an entirely blank estimate stays unknown -- in the browser and at the server
+      { const fx = fixture(); calls.length = 0; const { page, context, T } = await open(fx);
+        const btn = T('repair-approval-approve');
+        await btn.click({ force: true }).catch(() => {}); await settle(page);
+        const RAI = require(path.join(APP, 'netlify/functions/lib/repair-approval-integration.ts'));
+        const server = RAI.recomputeRepairs({}, { description: '', amount: '' });
+        check('AC7 an entirely blank estimate: Approve disabled with the provisional headline; a forced click sends nothing; the server recompute refuses it (incomplete); Seller Call reads blank (unknown)',
+          (await btn.isDisabled()) && (await text(T('repair-approval-incomplete'))) === PROVISIONAL_HEADLINE && saves().length === 0 && server.kind === 'incomplete' && sellerCall(fx).kind === 'blank',
+          { server, sc: sellerCall(fx) });
+        await context.close();
+      }
+
+      // AC8: an explicitly entered $0 can be approved
+      { const fx = fixture(); calls.length = 0; const { page, context, T } = await open(fx);
+        await misc(page, '0'); await settle(page);
+        const enabled = !(await T('repair-approval-approve').isDisabled());
+        const r = await approveOnce(page, T);
+        await context.close();
+        const sc = sellerCall(fx);
+        check('AC8 an explicit $0 (Misc "0", nothing else answered): Approve enabled; one save verifies; GHL holds 0; Seller Call reads approved at $0',
+          enabled && r.sent === 1 && /^Recorded repair approval — checked as of /.test(r.text || '') && Number(oppValue(fx, F_EST)) === 0 && sc.kind === 'approved' && sc.amount === 0, { enabled, r, ghl: oppValue(fx, F_EST), sc });
+      }
+
+      // AC9: the SAVE fails (the evidence note write is uncertain) -> says so; the total stays unapproved
+      { const fx = fixture(); calls.length = 0; const { page, context, T } = await open(fx);
+        for (let i = 1; i < ROWS; i++) await pick(page, i, 'Good');
+        await misc(page, '5000'); await settle(page);
+        ghl.reset(); ghl.script([{ kind: 'notePost', status: 500 }]);
+        const r = await approveOnce(page, T);
+        await waitText(T('repair-approval-status'), SAVING);
+        const sf = await surfaces(fx);
+        check('AC9 the save fails (evidence note write uncertain, no note id established): "Saving repair estimate…", Approve disabled, no retry; Seller Call and server readiness agree: NOT approved (pending, saving)',
+          r.sent === 1 && r.text === SAVING && (await T('repair-approval-approve').isDisabled()) && saves().length === 1 && sf.uw === 'saving' && sf.seller === 'pending' && sf.sellerStage === 'saving' && sf.server === 'pending' && sf.serverStage === 'saving', { r, sf });
+        await context.close();
+      }
+
+      // AC10: the save lands but VERIFICATION cannot read the evidence back -> never "checked"; the total stays unapproved
+      { const fx = fixture(); calls.length = 0; const { page, context, T } = await open(fx);
+        await misc(page, '5000'); await settle(page);
+        ghl.reset(); ghl.script([{ kind: 'noteGet', hide: true }, { kind: 'noteGet', hide: true }, { kind: 'noteGet', hide: true }, { kind: 'noteGet', hide: true }]);
+        const r = await approveOnce(page, T);
+        await settle(page, 600);
+        const status = await text(T('repair-approval-status'));
+        ghl.reset();
+        const sf = await surfaces(fx);
+        /* CLOSED by Bones R3 ACCEPT (was the 3b97b36 OPEN item): the note and the fields DID land, but verification failed;
+           Seller Call and server readiness now read the server's verdict, so all three agree -- pending, never approved. */
+        check('AC10 verification fails (the evidence note cannot be read back): result and status "Verification pending", Check again offered, never "checked"; Approve disabled; no retry; Seller Call and server readiness agree: NOT approved (pending)',
+          r.sent === 1 && r.text === PENDING && status === PENDING && (await T('repair-approval-check-again').count()) === 1 && (await T('repair-approval-approve').isDisabled()) && saves().length === 1
+            && sf.seller === 'pending' && sf.sellerStage === 'verification' && sf.server === 'pending' && sf.serverStage === 'verification', { r, status, sf });
+        await context.close();
+      }
+
+      /* BR (Bones R3 ACCEPT proof): Brad's main case on the REAL Underwriting page -- Misc $5,000, ALL other rows Not asked,
+         ONE Approve -- with a delayed save: the amount PUT's outcome unknown -> Verification pending -> Check again -> GHL
+         applies the original PUT AFTER the 60 s margin -> Check again verifies with no second GHL write; reload; Seller Call
+         and server readiness agree at every step. */
+      { const fx = fixture(); calls.length = 0; ghl.reset(); const { page, context, T } = await open(fx);
+        const ghlWrites = () => ghl.log.filter((e) => (e.kind === 'notePost' || e.kind === 'oppPut') && (e.path.includes(fx.opp) || e.path.includes(fx.contact))).length;
+        await misc(page, '5000'); await settle(page);
+        const before = { unanswered: await unanswered(page), total: await shownTotal(page), enabled: !(await T('repair-approval-approve').isDisabled()) };
+        ghl.script([{ kind: 'oppPut', status: 500, noApply: true }]);
+        const r = await approveOnce(page, T);
+        await waitText(T('repair-approval-status'), PENDING);
+        const s1 = await surfaces(fx);
+        check('BR1 Misc $5,000, all 7 rows Not asked (unknown, total $5,000), ONE Approve; the amount PUT is uncertain -> result and status "Verification pending", Check again offered, Approve disabled; all three surfaces: pending',
+          before.unanswered === ROWS && before.total === 5000 && before.enabled && r.sent === 1 && r.text === PENDING && (await T('repair-approval-check-again').count()) === 1 && (await T('repair-approval-approve').isDisabled())
+            && s1.uw === 'pending_verification' && s1.seller === 'pending' && s1.server === 'pending' && ghlWrites() === 2, { before, r, s1 });
+        await T('repair-approval-check-again').click(); await waitText(T('repair-approval-recheck-result'), PENDING); await settle(page, 400);
+        check('BR2 Check again while GHL still shows the prior values: "Verification pending" (still unapproved), no GHL write, still exactly one save',
+          (await text(T('repair-approval-recheck-result'))) === PENDING && (await text(T('repair-approval-status'))) === PENDING && ghlWrites() === 2 && saves().length === 1, await text(T('repair-approval-recheck-result')));
+        // GHL applies the ORIGINAL PUT now, after the ownership window (admittedAt + 110 s)
+        const put = ghl.log.filter((e) => e.kind === 'oppPut' && e.path.endsWith(`/${fx.opp}`)).pop(); const o = ghl.opps.get(fx.opp);
+        for (const f of JSON.parse(put.body).customFields) o.customFields = o.customFields.filter((e) => e.id !== f.id).concat([{ id: f.id, fieldValue: f.field_value }]);
+        await afterWindow(async () => { await T('repair-approval-check-again').click(); await waitText(T('repair-approval-status'), CHECKED_EXACT, 20000); });
+        await settle(page, 400);
+        const s2 = await surfaces(fx);
+        check('BR3 after the window, with the late original PUT applied: Check again -> "checked", "Recorded repair total: $5,000.", Check again gone; ZERO further GHL writes (one note POST + one PUT in all); all three surfaces agree: verified $5,000',
+          CHECKED_EXACT.test(await text(T('repair-approval-status'))) && (await text(T('repair-approval-recorded-total'))) === recordedLine(5000) && (await T('repair-approval-check-again').count()) === 0 && ghlWrites() === 2
+            && s2.uw === 'checked' && s2.uwTotal === 5000 && s2.seller === 'approved' && s2.sellerAmount === 5000 && s2.server === 'approved' && s2.serverAmount === 5000, s2);
+        await context.close();
+        const v = await open(fx); await waitText(v.T('repair-approval-status'), CHECKED_EXACT); await settle(v.page);
+        check('BR4 reload: checked, "Recorded repair total: $5,000.", every row still Not asked (answers are never stored), no Check again', CHECKED_EXACT.test(await text(v.T('repair-approval-status'))) && (await text(v.T('repair-approval-recorded-total'))) === recordedLine(5000) && (await unanswered(v.page)) === ROWS && (await v.T('repair-approval-check-again').count()) === 0);
+        await v.context.close();
+      }
+      // BR5: Brad's main case, first save succeeds: all three surfaces agree right away
+      { const fx = fixture(); calls.length = 0; ghl.reset(); const { page, context, T } = await open(fx);
+        await misc(page, '5000'); await settle(page);
+        const r = await approveOnce(page, T); await waitText(T('repair-approval-status'), CHECKED_EXACT);
+        const sf = await surfaces(fx);
+        check('BR5 Misc $5,000 with every other row Not asked, ONE Approve, first save verifies: Underwriting checked $5,000, Seller Call and server readiness approved $5,000; one save',
+          r.sent === 1 && CHECKED_EXACT.test(r.text || '') && sf.uw === 'checked' && sf.uwTotal === 5000 && sf.seller === 'approved' && sf.sellerAmount === 5000 && sf.server === 'approved' && sf.serverAmount === 5000 && saves().length === 1, sf);
+        await context.close();
+      }
     }
 
     check('X1 no page errors or console errors in any scenario', pageErrors.length === 0, pageErrors);

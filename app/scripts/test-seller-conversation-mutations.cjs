@@ -5,11 +5,11 @@
  *   requireanswer -- an answer is required before Next  -> a "B: Next is enabled" check fails
  *   writeonnext   -- moving sends a GHL write           -> "H: zero GHL writes" fails
  *   dropdrafts    -- moving discards typed drafts       -> "D: four typed draft answers survive" fails
- *   sharedkey     -- drafts in one shared store/key      -> "I: B's price draft field is empty" fails (Bones P2-3)
+ *   sharedkey     -- drafts in one shared store/key      -> "I: B's price draft field is not A's" fails (Bones P2-3)
  *   stalesource   -- the page applies a late old read    -> "I: after A's late reads land" fails (Bones P2-3)
  *   sametab       -- the repair estimate replaces the page -> "P2-1: it opens in a new tab" fails
  *   (recapsaved retired with the superseded P2-2 recap; Captain C8 2026-11-03)
- *   summarymissing    -- Summary drops General notes        -> "SUM: Summary shows the call note" fails
+ *   summarymissing    -- Summary drops General notes        -> "SUM: Summary shows the read-back" fails
  *   summaryunanswered -- Summary prints Unanswered for blanks -> "SUM: a blank answer stays blank" fails
  *   summarystale      -- Summary reads another copy          -> "SUM: every Summary answer equals the editable Call notes value" fails
  *   notesdiverge  -- Call notes edit a separate copy      -> "SA notes: typing in the notes shows in the card" fails (slice A)
@@ -34,10 +34,10 @@ const EXPECT = {
   requireanswer: /^FAIL {2}B: Next is enabled on /m,
   writeonnext: /^FAIL {2}H: zero GHL writes/m,
   dropdrafts: /^FAIL {2}D: four typed draft answers survive/m,
-  sharedkey: /^FAIL {2}I: B's price draft field is empty/m,
+  sharedkey: /^FAIL {2}I: B's price draft field is not A's/m,
   stalesource: /^FAIL {2}I: after A's late reads land/m,
   sametab: /^FAIL {2}P2-1: it opens in a new tab/m,
-  summarymissing: /^FAIL {2}SUM: Summary shows the call note/m,
+  summarymissing: /^FAIL {2}SUM: Summary shows the read-back/m,
   summaryunanswered: /^FAIL {2}SUM: a blank answer stays blank/m,
   summarystale: /^FAIL {2}SUM: every Summary answer equals the editable Call notes value/m,
   notesdiverge: /^FAIL {2}SA notes: typing in the notes shows in the card/m,

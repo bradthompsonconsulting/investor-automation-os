@@ -62,7 +62,7 @@ check('A: exact header line', lines[0] === 'IAOS SELLER CONVERSATION — iaos-se
 check('A: metadata lines in order: Recorded at, Operator (UNAVAILABLE when unknown), Opportunity, Call, Opening type',
   same(lines.slice(1, 6), [`Recorded at: ${AT}`, 'Operator: UNAVAILABLE', `Opportunity: ${OPP}`, `Call: ${CALL}`, 'Opening type: Inbound Inquiry']), lines.slice(1, 6));
 const headings = lines.filter((l) => l.startsWith('## '));
-check('A: every question heading in order, then General notes', same(headings, [...C.QUESTIONS.map((q, i) => `## ${i === 0 ? q.title : `${i}. ${q.title}`}`), '## General notes']), headings);
+check('A: every question heading in order, then General notes', same(headings, [...N.SELLER_CONVERSATION_V1_SCHEMA.map((q) => `## ${q.heading}`), '## General notes']), headings);
 check('A: "Seller doesn\'t know" is its own literal line under As-is', lines[lines.indexOf('## 7. As-is sale fit') + 1] === "Seller doesn't know");
 check('A: a blank answer is an empty string, never "Unanswered"', lines.includes('Street: ""') && !body.includes('Unanswered'));
 check('A: answers are exactly the noteFor values (JSON string literal per line)', lines.includes(`Owner / decision-maker: ${JSON.stringify('Ready and a sibling\n  (sibling lives in Ohio)  ')}`) && lines.includes('Occupancy: "Tenant Occupied"') && lines.includes(`Price notes: ${JSON.stringify('Said "about" 410 — maybe less')}`));
@@ -73,7 +73,7 @@ const parsed = N.parseSellerConversationNote(body);
 check('A: parses back to the same call, opportunity, time, operator and opening', !!parsed && parsed.callId === CALL && parsed.opportunityId === OPP && parsed.at === AT && parsed.operator === null && parsed.opening === 'inbound');
 check('A: round trip: every answer and mark equals the draft projection', !!parsed && parsed.questions.every((q, i) => ROWS[i].id === q.id && ROWS[i].dontKnow === q.dontKnow && ROWS[i].answers.every((a) => q.answers[a.fieldId] === a.value)) && parsed.general === d.notes);
 const reformat = parsed && N.formatSellerConversationNote({ opportunityId: parsed.opportunityId, callId: parsed.callId, at: parsed.at, operator: parsed.operator, opening: parsed.opening,
-  rows: [...C.QUESTIONS.map((q, i) => ({ kind: 'question', id: q.id, heading: i === 0 ? q.title : `${i}. ${q.title}`, dontKnow: parsed.questions[i].dontKnow, answers: q.fields.map((f) => ({ fieldId: f.id, label: f.label, value: parsed.questions[i].answers[f.id] })) })), { kind: 'general', id: 'general', heading: 'General notes', value: parsed.general }] });
+  rows: [...N.SELLER_CONVERSATION_V1_SCHEMA.map((q, i) => ({ kind: 'question', id: q.id, heading: q.heading, dontKnow: parsed.questions[i].dontKnow, answers: q.fields.map((f) => ({ fieldId: f.id, label: f.label, value: parsed.questions[i].answers[f.id] })) })), { kind: 'general', id: 'general', heading: 'General notes', value: parsed.general }] });
 check('A: round trip: format(parse(body)) is byte-identical', reformat === body);
 const emptyBody = N.formatSellerConversationNote(input({ rows: C.noteFor(C.EMPTY_CONVERSATION), opening: 'cold' }));
 check('A: an all-blank call formats and parses (every value "")', !!N.parseSellerConversationNote(emptyBody) && N.parseSellerConversationNote(emptyBody).questions.every((q) => Object.values(q.answers).every((v) => v === '')));
@@ -94,8 +94,9 @@ check('A parse refuses: a body over the size limit', N.parseSellerConversationNo
 check('A format refuses: rows that are not the v1 schema (a missing General notes row, a renamed label)',
   throws(() => N.formatSellerConversationNote(input({ rows: ROWS.slice(0, -1) }))) && throws(() => N.formatSellerConversationNote(input({ rows: ROWS.map((r) => (r.id === 'timing' ? { ...r, answers: [{ ...r.answers[0], label: 'When' }] } : r)) }))));
 check('A format refuses: a non-canonical time or a bad id', throws(() => N.formatSellerConversationNote(input({ at: '2026-11-03' }))) && throws(() => N.formatSellerConversationNote(input({ callId: 'a b' }))));
-const derived = C.QUESTIONS.map((q, i) => ({ id: q.id, heading: i === 0 ? q.title : `${i}. ${q.title}`, fields: q.fields.map((f) => ({ id: f.id, label: f.label })) }));
-check('A: the frozen v1 schema equals what QUESTIONS projects today (a change here needs a v2 carrier)', same(derived, N.SELLER_CONVERSATION_V1_SCHEMA));
+/* Seller Workspace Plan v3 Part 1: the note is projected by noteFor from the answer buckets, independent of the question order. */
+const derived = C.noteFor(C.EMPTY_CONVERSATION).filter((r) => r.kind === 'question').map((r) => ({ id: r.id, heading: r.heading, fields: r.answers.map((a) => ({ id: a.fieldId, label: a.label })) }));
+check('A: the frozen v1 schema equals what noteFor projects today (a change here needs a v2 carrier)', same(derived, N.SELLER_CONVERSATION_V1_SCHEMA));
 check('A: the frozen opening labels equal OPENINGS', same(Object.fromEntries(C.OPENINGS.map((o) => [o.id, o.label])), N.SELLER_CONVERSATION_OPENING_LABELS));
 const later = N.formatSellerConversationNote(input({ at: '2026-11-03T16:00:00.000Z', rows: C.noteFor({ ...d, notes: 'corrected' }) }));
 const otherCall = N.formatSellerConversationNote(input({ callId: 'call-0002' }));

@@ -25,6 +25,10 @@
  * duplicate or newer-but-incomplete readback writes nothing.
  */
 
+import { WriteRefusedError } from "./write-command";
+/** INV-104: the server code for an acceptance its readiness check refused (lib/write-note-guard.ts). */
+export const ACCEPTANCE_REFUSED_CODE = "acceptance_not_authorized";
+
 export interface AcceptWritesClient {
   setCurrentOffer(opportunityId: string, value: number): Promise<{ ok: boolean }>;
   createNote(contactId: string, body: string): Promise<unknown>;
@@ -35,10 +39,13 @@ export type AcceptWritesResult =
   | { stage: "offer_failed"; acceptanceRecorded: false; message: string }
   | { stage: "offer_unconfirmed"; acceptanceRecorded: false; message: string }
   | { stage: "note_failed"; acceptanceRecorded: "unknown"; message: string }
+  /** INV-104: the offer IS saved; the server proved the agreement was NOT recorded (refused before sending). */
+  | { stage: "acceptance_refused"; acceptanceRecorded: false; offerSaved: true; message: string; reasons: string[] }
   | { stage: "timestamp_failed"; acceptanceRecorded: true; note: string; pendingTimestamp: string; message: string }
   | { stage: "complete"; acceptanceRecorded: true; note: string };
 
 const errorText = (e: unknown) => ((e as Error)?.message ?? "unknown error");
+const money = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
 export async function runConfirmAcceptWrites(
   client: AcceptWritesClient,
@@ -56,6 +63,10 @@ export async function runConfirmAcceptWrites(
   try {
     await client.createNote(args.contactId, args.note);
   } catch (e) {
+    if (e instanceof WriteRefusedError && e.code === ACCEPTANCE_REFUSED_CODE) {
+      return { stage: "acceptance_refused", acceptanceRecorded: false, offerSaved: true, reasons: e.reasons,
+        message: `Current Offer ${money(args.offerValue)} is saved on this deal, but the agreement was NOT recorded. ${e.message} Agreement Reached was not recorded and nothing else was sent.` };
+    }
     return { stage: "note_failed", acceptanceRecorded: "unknown", message: `The acceptance may or may not have been recorded (${errorText(e)}). Nothing more will be sent for this deal until IAOS can prove what happened.` };
   }
   try {

@@ -1,0 +1,27 @@
+{
+  "_comment": "S8-RP: repairs approval with untouched Not asked rows (Brad acceptance case, Captain 2026-11-21). FOUR protected changes, chained AFTER S8-RA from the bytes every earlier amendment leaves expected (no earlier link touches any of them); no addition; no write-count amendment. Every earlier amendment and the base manifest are unchanged.",
+  "candidate": "b15-repairs-partial-approval on 8c3f673",
+  "changes": {
+    "src/lib/repair-estimation/operator-model.ts": {
+      "from": "692d3f199dc3aff60349b65e05c997cef133a6bcafeecb690ebd40adac6ac2a5",
+      "to": "23013eeb5a1e2de1cc7b9aeda3e3f3d2dadffd501fbea68f194e879e2eb87d12",
+      "reason": "approvalReadiness(): an estimate is APPROVABLE with at least one explicit answer (a valid row amount, $0 and Good included, or a Miscellaneous amount) and nothing unresolved except untouched Not asked rows; OperatorEstimate gains approvable and notAskedRows. buildLines, the total and incomplete are unchanged. Proven by test-repair-approval-browser.cjs I2/I2b/AC1-AC8 and test-repair-approval-integration.cjs V2/V2b/V2c."
+    },
+    "netlify/functions/lib/repair-approval-integration.ts": {
+      "from": "9cb1e661c1b37ba73599bad5499bd67ae23f5afe4472416aa463fe3c3c943bf0",
+      "to": "ab991a2253aa6bfd92be7fa2c295c326a78f109cb50154df0daa7e4e2892d77f",
+      "reason": "recomputeRepairs admits an approvable estimate (was: only a complete one) and returns complete = every row answered. An entirely blank estimate, an invalid amount or a cleared condition is still incomplete -> 422, never admitted. Total, line count and basis digest are computed exactly as before."
+    },
+    "netlify/functions/lib/repair-evidence.ts": {
+      "from": "a24d22d53e3917428956a8a138b550da83ba9dd20614b804f0aa8aaeec773753",
+      "to": "ae10630f59d41c8224ab7cef17af537e46cecff371016834e7c075fcc127b83e",
+      "reason": "RepairPayload.complete: true -> boolean. The note renders and parses Complete: true|false; layout, labels and the digest scheme are unchanged, so every earlier note (Complete: true) re-renders byte-identically. Proven by test-repair-completion.cjs A2 and test-repair-approval-ledger.cjs (client/server parity, incl. Complete: false)."
+    },
+    "netlify/functions/repair-approval-save.ts": {
+      "from": "93bfb8bc0552b2cb3135b76868e7e215959393edab05a5575530f14a19a1c6e6",
+      "to": "05cf0e48c35eee36284fc040b7445cf5077b6e9eb56f9f2f07f55ae9bb2a79ba",
+      "reason": "The admitted payload carries complete from the recompute (was the literal true). No other change to admission, dispatch or verification."
+    }
+  },
+  "additions": {}
+}

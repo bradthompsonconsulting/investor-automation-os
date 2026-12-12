@@ -28,7 +28,7 @@ const nbq = read('src/lib/underwriting/next-best-question.ts');
 check('F34 ARV and deal economics are the operator categories',
   /export const OPERATOR_CATEGORIES: readonly MaterialCategory\[\] = \["arv", "deal_economics"\];/.test(nbq), true);
 check('F34 the page reads the operator checklist from the same engine',
-  /computeOperatorChecklist\(readiness, known, board8\)/.test(page), true);
+  /computeOperatorChecklist\(newOfferReadiness, known, board8\)/.test(page), true);
 {
   const cardStart = page.indexOf('data-testid="next-best-question-panel"');
   const checklistAt = page.indexOf('data-testid="operator-underwriting-checklist"');
@@ -68,8 +68,14 @@ check('F29 the contact page calls the GHL action by the Seller Call name',
 check('F30 both outcome sets say what they are for and where the other lives',
   /export const CALL_LOG_PURPOSE =/.test(copy) && /\{CALL_LOG_PURPOSE\}/.test(callLog)
     && /export const CONVERSATION_OUTCOME_PURPOSE =/.test(copy) && /\{CONVERSATION_OUTCOME_PURPOSE\}/.test(page), true);
-check('F30 the two sets stay separate (Seller Call does not mount the call log)',
-  /<CallLogControl/.test(page), false);
+// Seller Workspace Part 4 (plan v3 Finish Call, Captain GO 2026-11-30) supersedes "Seller Call does not mount the call
+// log": the SAME CallLogControl now sits on Seller Call, in one Finish Call section, BEFORE the conversation outcome. The
+// two sets stay separate controls with separate writers (the call log never records an outcome).
+check('F30 the two sets stay separate controls: Seller Call mounts the call log once, inside Finish Call, before the separate conversation outcome panel',
+  (page.match(/<CallLogControl/g) || []).length === 1
+    && page.indexOf('data-testid="finish-call"') !== -1
+    && page.indexOf('data-testid="finish-call"') < page.indexOf('<CallLogControl')
+    && page.indexOf('<CallLogControl') < page.indexOf('data-testid="call-outcome-panel"'), true);
 check('F32 the readiness badge collapses its reasons to a count',
   /<details data-testid="readiness-reasons"/.test(page) && /open \{readiness\.reasons\.length === 1 \? "item" : "items"\}/.test(page), true);
 check('F33 the decision panel opens only from the per-deal state, set once inputs belong to the contact on screen',
@@ -91,7 +97,8 @@ check('F33 a stale decision says so in the panel summary',
 check('F32 the sticky deal bar still states ARV and Repairs (unchanged)',
   /* B15-22: the two cells may carry their approval note (withNote); label, value and wait text unchanged. */
   /(?:withNote\()?factCell\("arv", "ARV", input\.arv, "Not yet established"\)(?:, arvNote\))?,\r?\n\s+(?:withNote\()?factCell\("repairs", "Repairs", input\.repairs, "Not yet established"\)(?:, repairsNote\))?,/.test(read('src/lib/seller-call-deal-bar.ts'))
-    && /<DealBar cells=\{dealBarCells\}(?: compact)? \/>/.test(page), true);
+    /* B15-26 (INV-134): DealBar may also take the spread status (colors the Spread figure only). */
+    && /<DealBar cells=\{dealBarCells\}(?: compact)?(?: spreadStatus=\{spreadStatus\})? \/>/.test(page), true);
 check('F32 the operator checklist is unchanged',
   page.includes('data-testid="operator-underwriting-checklist"'), true);
 check('F32 with no ARV the ARV & Comps line names the next action (Jess, option B)',

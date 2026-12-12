@@ -309,7 +309,11 @@ export function attemptRecordOutcome(args: {
     at: args.at,
     operator: args.operator,
     snapshot: args.snapshot,
-    reason: args.kind === "pass" ? args.reason : null,
+    /* B15-30 / INV-140 (Captain build GO 2026-12-02; Jess ruling): a Follow-Up keeps its callback reason on the
+       EXISTING Reason line, folded to one line (the format is one fact per line). Empty stays UNAVAILABLE, so older
+       notes and a Follow-Up without a reason read back exactly as before. */
+    reason: args.kind === "pass" ? args.reason
+      : args.kind === "follow_up" ? (args.reason.replace(/\s+/g, " ").trim().slice(0, 200) || null) : null,
     followUpAt: args.kind === "follow_up" ? new Date(args.followUpAt).toISOString() : null,
   });
   return { ok: true, note };

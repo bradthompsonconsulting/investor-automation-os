@@ -117,8 +117,8 @@ async function main() {
   const results = (page) => page.locator('[data-testid^="sc-save-result-"]').evaluateAll((els) => els.map((e) => e.className.replace(/.*sc-save-result-/, '')));
   async function typeCall(page, { address = false } = {}) {
     await press(page, 'sc-nav-opening'); await fill(page, 'sc-field-opening-response', OPEN_TEXT);
-    await press(page, 'sc-nav-occupancy'); await T(page, 'sc-field-occupancy-occupancy').selectOption('Tenant Occupied').catch(() => {});
-    await press(page, 'sc-nav-timing'); await fill(page, 'sc-field-timing-timing', 'Close by March 1');
+    await press(page, 'sc-nav-goal');   /* Version 3: occupancy and timing are asked in "goal" */ await T(page, 'sc-field-occupancy-occupancy').selectOption('Tenant Occupied').catch(() => {});
+    /* Captain 2026-11-25 (third walkthrough): Preferred timing is ASAP / Flexible; ASAP with the preferred closing date 2027-03-01 stands in for the old typed 'Close by March 1' (both differ from the record). */ await press(page, 'sc-field-timing-timing-asap'); await fill(page, 'sc-field-timing-timing-date', '2027-03-01');
     await press(page, 'sc-nav-price'); await fill(page, 'sc-field-price-amount', '410000');
     await press(page, 'sc-nav-asis'); await press(page, 'sc-dont-know');
     if (address) {
@@ -128,8 +128,9 @@ async function main() {
     await fill(page, 'sc-call-notes', NOTES_TEXT);
     await page.waitForTimeout(500);
   }
-  /** The kept record's draft (a JSON string inside the JSON record) marks Ownership skipped. */
-  const skippedOwnership = (raw) => { try { return JSON.parse(JSON.parse(raw).values.v).answers.ownership.mark === 'skipped'; } catch { return false; } };
+  /** The kept record's draft (a JSON string inside the JSON record) marks Reason skipped. */
+  /* 2026-11-25: the Owner step is gone (Speaking with is on the Opening); the Skip mark is put on Reason, also a v1 bucket the note carries without its Skip mark. */
+  const skippedOwnership = (raw) => { try { return JSON.parse(JSON.parse(raw).values.v).answers.reason.mark === 'skipped'; } catch { return false; } };
   const conversationNotes = (writes) => writes.filter((w) => w.operation === 'note.create' && /conversation/i.test(String(w.args && w.args.body))).length;
 
   try {
@@ -195,7 +196,7 @@ async function main() {
       await typeCall(s.page);
       await press(s.page, 'sc-nav-summary'); await press(s.page, 'sc-save'); await s.page.waitForTimeout(300); await waitIdle(s.page); await s.page.waitForTimeout(800);
       const cleared = (await kept(s.page)).length === 0;
-      await press(s.page, 'sc-nav-ownership'); await press(s.page, 'sc-skip'); await s.page.waitForTimeout(1000);
+      await press(s.page, 'sc-nav-reason'); await press(s.page, 'sc-skip'); await s.page.waitForTimeout(1000);
       const keptNow = await kept(s.page);
       check('C4 a confirmed save, then a Skip mark (not part of the saved note): the change is KEPT as a draft', cleared && keptNow.length === 1 && skippedOwnership(keptNow[0]), { cleared, kept: keptNow.length });
       await s.context.close();

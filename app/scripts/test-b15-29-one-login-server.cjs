@@ -939,14 +939,14 @@ const signTok = (claims, secret) => { const crypto = require('node:crypto'); con
   // =========================================================================== I
   const READERS = ['call-eligibility', 'call-log-barrier', 'current-offer-barrier', 'ghl-calendar-events', 'ghl-contact-conversations', 'ghl-contact', 'ghl-contacts',
     'ghl-conversations', 'ghl-documents-capability', 'ghl-mailers', 'ghl-opportunities', 'ghl-proxy', 'ghl-underwriting-policy', 'repair-approval-status'];
-  const WRITERS = ['call-log-barrier', 'current-offer-barrier', 'generate-contract-pdf', 'ghl-contract-send-readback', 'ghl-executed-artifact-upload', 'ghl-write', 'property-answer', 'repair-approval-save'];
+  const WRITERS = ['call-log-barrier', 'current-offer-barrier', 'generate-contract-pdf', 'ghl-contract-send-readback', 'ghl-executed-artifact-upload', 'ghl-write', 'property-answer', 'repair-approval-recheck', 'repair-approval-save'];   // + repair-approval-recheck (Check again, Bones R3 ACCEPT): write session + origin + revocation
   const RETIRED = ['ghl-contract-send-execute', 'ghl-contract-send-reserve'];
   // Jeff work order T3: the Test-only probe functions (Production 404) -- their own class, so the business inventory stays exact.
   const TEST_ONLY_READERS = ['protected-noop-read', 'session-authority-probe'];
   const TEST_ONLY_WRITERS = ['protected-noop'];
   const all = fs.readdirSync(FUNCTIONS).filter((f) => f.endsWith('.ts')).map((f) => f.slice(0, -3));
   const src = (n) => fs.readFileSync(path.join(FUNCTIONS, n + '.ts'), 'utf8');
-  await check('I1 inventory: the files calling readAuthRefusal are exactly the 14 readers; those calling requireAppWriter are exactly the 8 writers + 2 retired 410 endpoints', async () => {
+  await check('I1 inventory: the files calling readAuthRefusal are exactly the 14 readers; those calling requireAppWriter are exactly the 9 writers + 2 retired 410 endpoints', async () => {
     assert.deepEqual(all.filter((n) => /readAuthRefusal\(event\)/.test(src(n))).sort(), [...READERS, ...TEST_ONLY_READERS].sort());
     assert.deepEqual(all.filter((n) => /requireAppWriter\(event\)/.test(src(n))).sort(), [...WRITERS, ...RETIRED, ...TEST_ONLY_WRITERS].sort());
   });

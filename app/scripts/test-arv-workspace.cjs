@@ -83,7 +83,7 @@ check('Level 2 instruction reaches workspace model', needsMore.search.nextInstru
 
 const ui = fs.readFileSync(UI, 'utf8');
 const page = fs.readFileSync(PAGE, 'utf8');
-for (const label of ['Preliminary ARV', 'Evidence state', 'Accepted comps', 'Median sale', 'PPSF cross-check', 'View Comps', 'Approve ARV', 'Override', 'Get More Comps', 'Import PropStream CSV', 'Imported source evidence', 'Reasons:', 'Warnings:']) {
+for (const label of ['Preliminary ARV', 'Evidence state', 'Accepted comps', 'Median sale', 'PPSF cross-check', 'View Comps', 'Approve ARV', 'Override', 'Get More Comps', 'Import PropStream CSV', 'Imported source evidence', 'Why:', 'Warnings:'] /* Seller Workspace Part 2 correction: the reasons line reads "Why:" */) {
   check(`UI exposes ${label}`, ui.includes(label), true);
 }
 check('UI exposes manual-review state', ui.includes('Manual review required'), true);
@@ -94,7 +94,7 @@ check('workspace model uses B7-05 engine', fs.readFileSync(MODEL, 'utf8').includ
 check('workspace model uses B7-06 engine', fs.readFileSync(MODEL, 'utf8').includes('reconcileAcceptedCompArv({'), true);
 check('normal underwriting flow supplies selected opportunity',
   /* B15-22: plus the ARV the page already resolved, for the approved-ARV-on-record line. */
-  page.includes('<ArvCompsWorkspace contact={contact} opportunityId={screen.opportunity.id} currentArv={screen.state === "configuration_error" ? null : screen.known.arv} />'), true);
+  page.includes('<ArvCompsWorkspace key={screen.opportunity.id} contact={contact} opportunityId={screen.opportunity.id} currentArv={screen.state === "configuration_error" ? null : screen.known.arv} />'), true);
 check('approval uses explicit persistence boundary',
   ui.includes('persist({ kind: "approved", amount: preliminaryArv, recommendedArv: preliminaryArv, revision })'), true);
 check('override preserves preliminary recommendation',

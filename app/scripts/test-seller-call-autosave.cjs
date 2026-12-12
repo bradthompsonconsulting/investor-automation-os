@@ -36,7 +36,7 @@ Module._resolveFilename = ((original) => function (name, parent, ...rest) {
 const { createBarrierFixture } = require('./harness/current-offer-barrier-fixture.cjs');
 const { parseOutcomeNote } = require(path.join(APP, 'src/lib/seller-call-outcome.ts'));
 const { parseSellerPositionNote } = require(path.join(APP, 'src/lib/seller-call-seller-position-note.ts'));
-const { parseTransactionAssumptionsNote, parseSellerPricePositionNote } = require(path.join(APP, 'src/lib/seller-call-readiness-carriers.ts'));
+const { parseTransactionAssumptionsNote, parseSellerPricePositionNote, formatSellerPricePositionNote } = require(path.join(APP, 'src/lib/seller-call-readiness-carriers.ts'));
 
 /** Taken from the finished file, never back-filled from a passing run: one per probe()/check() call site. */
 const FLOOR = 21;
@@ -63,9 +63,17 @@ const OPPS = () => [
   { id: `${D}-opp2`, contactId: D, name: 'Delta second deal' },
 ];
 let db; let slowReads; let writeGate; let failWrites;
+const SEED_PRICES = [[`${A}-opp`, 200000], [`${B}-opp`, 210000], [`${D}-opp`, 200000], [`${D}-opp2`, 220000]];
 function resetDb() {
   db = Object.fromEntries(Object.entries(PEOPLE).map(([id, [first]]) => [id,
     { id, first, notes: [{ id: `${id}-n1`, body: `Seed note for ${first}`, dateAdded: '2026-09-30T12:00:00.000Z' }] }]));
+  /* Captain walkthrough 2026-11-30: the initial Seller price is entered once, at Price expectations; the counter (the
+     Seller Position these probes exercise, on Offer Strategy) opens once a price is on record. Each deal starts with its
+     own recorded Seller price, so a counter can be entered (distinct figures keep deal / seller isolation visible). */
+  for (const [opp, price] of SEED_PRICES) {
+    const c = OPPS().find((o) => o.id === opp).contactId;
+    db[c].notes.push({ id: `${c}-seed-${opp}`, body: formatSellerPricePositionNote({ opportunityId: opp, at: '2026-09-29T12:00:00.000Z', operator: null, kind: 'price', price }), dateAdded: '2026-09-29T12:00:00.000Z' });
+  }
   slowReads = {};
   writeGate = null;   // when set: a promise every note write waits on
   failWrites = 0;     // number of upcoming note writes to fail with a 500
@@ -163,7 +171,8 @@ async function main() {
     if (deal) { await page.getByRole('button', { name: deal }).click({ timeout: 60000 }); }
     // Waits for controls the page had before autosave too, so a negative control reaches every check.
     await page.getByTestId('call-outcome-pass-toggle').waitFor({ timeout: 60000 });
-    await page.getByTestId('negotiation-seller-position-input').waitFor({ timeout: 60000 });
+    await page.getByTestId('negotiation-panel').waitFor({ timeout: 60000 });
+    await openOffer(page);
     await page.waitForTimeout(150);
   };
   /** A fresh page load (as a browser reload), then the seller (and deal). */
@@ -178,7 +187,19 @@ async function main() {
   // Text fields by placeholder (the same before and after autosave); the None boxes by their new test ids.
   const ta = (page) => ({ s: page.getByPlaceholder('Transaction structure'), c: page.getByPlaceholder('Closing/possession expectations'), t: page.getByPlaceholder('Known title complications'),
     sN: page.getByTestId('transaction-structure-none'), cN: page.getByTestId('transaction-closing-none'), tN: page.getByTestId('transaction-title-none') });
-  const sp = (page) => page.getByTestId('negotiation-seller-position-input');
+  /* Captain walkthrough 2026-11-30: the Seller Position (counter) is entered on Offer Strategy -- the same draft, autosave
+     and status as the removed Negotiation box (its status line and error stay in Negotiation). */
+  const sp = (page) => page.getByTestId('os-counter');
+  /** Bring Offer Strategy on screen (navigation only; nothing is saved). */
+  async function openOffer(page) {
+    // Hidden panels stay mounted, so "on screen" is visibility, not presence.
+    if (!(await page.getByTestId('os-counter').isVisible())) await page.getByTestId('sc-activity-offer').click({ timeout: 60000 });
+    await page.getByTestId('os-counter').waitFor({ state: 'visible', timeout: 60000 });
+  }
+  /** A control that cannot be edited: disabled, or not on screen at all (the page renders no deal-bound panel while loading). */
+  const notEditable = async (loc) => (await loc.count()) === 0 || !(await loc.isVisible()) || (await loc.isDisabled());
+  const priceField = (page) => page.getByTestId('sc-field-price-amount');
+  const confirmPrice = async (page, value) => { await page.getByTestId('sc-nav-price').click(); await priceField(page).fill(value); await page.getByTestId('sc-next').click(); };
   const leave = (page) => page.getByTestId('negotiation-panel').click({ position: { x: 5, y: 5 } });
   const saveChangesShown = async (page) => (await page.getByTestId('seller-call-save-changes').count()) === 1;
 
@@ -210,23 +231,26 @@ async function main() {
         const restored = await sp(page).inputValue();
         return { ok: spNotes(A)[1].value === 250000 && outcomes === 0 && restored === '250000', detail: { notes: spNotes(A), outcomes, restored } };
       });
-      await probe('Seller Position: clearing the field is saved, and a reload shows it empty (never the older number)', async () => {
-        await sp(page).fill('');
-        await leave(page);
-        await until(page, async () => spNotes(A).length === 3, 'cleared note');
-        await reload(page, A);
-        await page.waitForTimeout(400);
-        return { ok: spNotes(A)[2].kind === 'cleared' && (await sp(page).inputValue()) === '', detail: { last: spNotes(A)[2], value: await sp(page).inputValue() } };
-      });
+      /* (Captain 2026-11-30) The invalid-entry probe runs before the clear: a cleared Seller price closes the counter. */
       await probe('Seller Position: an invalid entry is never saved and says why', async () => {
         const before = noteWrites().length;
         await sp(page).fill('abc');
         await leave(page);
         await page.waitForTimeout(400);
         const err = await text(page, 'negotiation-seller-position-error');
-        await sp(page).fill('');
+        await sp(page).fill('250000');   // back to the saved figure (writes nothing); clearing is its own probe next
         await leave(page); await page.waitForTimeout(200);
         return { ok: noteWrites().length === before && !!err, detail: { writes: noteWrites().length - before, err } };
+      });
+      await probe('Seller Position: clearing the field is saved, and a reload shows it empty (never the older number)', async () => {
+        await sp(page).fill('');
+        await leave(page);
+        await until(page, async () => spNotes(A).length === 3, 'cleared note');
+        await reload(page, A);
+        await page.waitForTimeout(400);
+        // Captain 2026-11-30: with no Seller price left, the counter waits for a price entered at Price expectations.
+        const blocked = (await page.getByTestId('os-counter-blocked').count()) === 1 && await sp(page).isDisabled();
+        return { ok: spNotes(A)[2].kind === 'cleared' && (await sp(page).inputValue()) === '' && blocked, detail: { last: spNotes(A)[2], value: await sp(page).inputValue(), blocked } };
       });
       await context.close();
     }
@@ -304,19 +328,23 @@ async function main() {
       resetDb(); bf.reset(); log = [];
       const { context, page } = await open();
       await go(page, A);
-      await probe('price: saves on leave; a blank price writes nothing; the refusal is its own one-click record', async () => {
-        const input = page.getByTestId('seller-price-position-input');
-        await input.fill('$230,000');
-        await input.press('Tab');
-        await until(page, async () => priceNotes(A).length === 1, 'price note');
-        await input.fill('');
-        await input.press('Tab');
+      /* Captain walkthrough 2026-11-30: the initial Seller price is entered once, at Price expectations, and saved by an
+         explicit Confirm & Next (it no longer saves on leaving a Deal tools box). The refusal stays a one-click record. */
+      await probe('price (Price expectations): typing alone writes nothing; Confirm & Next saves it once; a blank price writes nothing; the refusal is its own one-click record', async () => {
+        const base = priceNotes(A).length;
+        await page.getByTestId('sc-nav-price').click(); await priceField(page).fill('$230,000'); await page.getByTestId('negotiation-panel').click({ position: { x: 5, y: 5 } });
         await page.waitForTimeout(400);
-        const afterBlank = priceNotes(A).length;
+        const whileTyping = priceNotes(A).length - base;
+        await page.getByTestId('sc-nav-price').click(); await page.getByTestId('sc-next').click();
+        await until(page, async () => priceNotes(A).length === base + 1, 'price note');
+        await confirmPrice(page, '');
+        await page.waitForTimeout(600);
+        const afterBlank = priceNotes(A).length - base;
         await page.getByTestId('record-seller-price-refused').click();
-        await until(page, async () => priceNotes(A).length === 2, 'refusal note');
-        const ok = priceNotes(A)[0].kind === 'price' && priceNotes(A)[0].price === 230000 && afterBlank === 1 && priceNotes(A)[1].kind === 'refused';
-        return { ok, detail: { notes: priceNotes(A), afterBlank } };
+        await until(page, async () => priceNotes(A).length === base + 2, 'refusal note');
+        const mine = priceNotes(A).slice(base);
+        const ok = whileTyping === 0 && mine[0].kind === 'price' && mine[0].price === 230000 && mine[0].opportunityId === `${A}-opp` && afterBlank === 1 && mine[1].kind === 'refused';
+        return { ok, detail: { whileTyping, mine, afterBlank } };
       });
       await context.close();
     }
@@ -369,32 +397,34 @@ async function main() {
         await until(page, async () => (await state(page, 'seller-price-position-save-status')) === 'saved', 'refusal saved after retry');
         await page.waitForTimeout(300);
         const ok = /Couldn.t save: GHL is not answering right now\. The refusal is kept\. Use Save changes to try again\./.test(msg || '') && !/Your text is kept/.test(msg || '')
-          && shown && stBack === 'error' && shownBack && before === 0 && same(priceNotes(A).map((n) => n.kind), ['refused'])
-          && !(await saveChangesShown(page)) && priceNotes(B).length === 0;
+          && shown && stBack === 'error' && shownBack && before === 1 && same(priceNotes(A).slice(1).map((n) => n.kind), ['refused'])
+          && !(await saveChangesShown(page)) && priceNotes(B).length === 1 /* Bravo's own seeded price only */;
         return { ok, detail: { msg, shown, stBack, shownBack, before, notes: priceNotes(A) } };
       });
-      await probe('price: blank edits stay no-write (after a refusal, and after a failed price that is then cleared); no retry is offered for a blank field', async () => {
-        const input = page.getByTestId('seller-price-position-input');
+      /* Captain walkthrough 2026-11-30: the same protections on the one entry point (Price expectations, explicit Confirm &
+         Next): a blank price writes nothing; a price whose save fails is never recorded, the typed figure is kept with a
+         message, and nothing is retried behind the operator's back; clearing that draft writes nothing. */
+      await probe('price: blank Confirm & Next stays no-write (after a refusal); a failed price is not recorded, its figure is kept with a message, nothing retries; clearing it writes nothing', async () => {
         const before = noteWrites().length;
-        await input.fill('5');
-        await input.fill('');
-        await input.press('Tab');
-        await page.waitForTimeout(400);
+        await page.getByTestId('sc-nav-price').click(); await priceField(page).fill('5'); await priceField(page).fill(''); await page.getByTestId('sc-next').click();
+        await page.waitForTimeout(600);
         const afterBlank = noteWrites().length - before;
         failWrites = 1;
-        await input.fill('240000');
-        await input.press('Tab');
-        await until(page, async () => (await state(page, 'seller-price-position-save-status')) === 'error', 'price failed');
+        await confirmPrice(page, '240000');
+        await until(page, async () => (await page.getByTestId('sc-step-msg').count()) + (await page.getByTestId('sc-step-msg-top').count()) > 0, 'price failed message');
         const attempts = noteWrites().length - before;
-        await input.fill('');
-        await input.press('Tab');
+        const kept = await priceField(page).inputValue();
+        const msgEl = (await page.getByTestId('sc-step-msg').count()) ? page.getByTestId('sc-step-msg') : page.getByTestId('sc-step-msg-top');
+        const msg = (await msgEl.innerText()).trim(); const kind = await msgEl.getAttribute('data-kind');
+        await page.waitForTimeout(1500);
+        const noRetry = noteWrites().length - before;
+        await priceField(page).fill('');
+        await page.getByTestId('negotiation-panel').click({ position: { x: 5, y: 5 } });
         await page.waitForTimeout(400);
         const afterClear = noteWrites().length - before;
-        const msg = await text(page, 'seller-price-position-save-status');
-        const shown = await saveChangesShown(page);
-        const ok = afterBlank === 0 && attempts === 1 && afterClear === 1 && !/Use Save changes/.test(msg || '') && !shown
-          && same(priceNotes(A).map((n) => n.kind), ['refused']);
-        return { ok, detail: { afterBlank, attempts, afterClear, msg, shown, notes: priceNotes(A) } };
+        const ok = afterBlank === 0 && attempts === 1 && noRetry === 1 && kept === '240000' && !!msg && afterClear === 1
+          && same(priceNotes(A).slice(1).map((n) => n.kind), ['refused']) && !(await saveChangesShown(page));
+        return { ok, detail: { afterBlank, attempts, noRetry, kept, msg, kind, afterClear, notes: priceNotes(A), saveChanges: await saveChangesShown(page) } };
       });
       await context.close();
     }
@@ -418,7 +448,8 @@ async function main() {
         await reload(page, D, { deal: 'Delta first deal' });
         const back = [await ta(page).s.inputValue(), await sp(page).inputValue()];
         const opps = taNotes(D).map((n) => n.opportunityId);
-        const ok = same(empty, ['', '']) && same(back, ['Deal one structure', '111000']) && same(opps, [`${D}-opp`, `${D}-opp2`]) && spNotes(D)[0].opportunityId === `${D}-opp`;
+        // Captain 2026-11-30: each deal opens on its OWN Seller price (deal two's recorded $220,000), never deal one's counter.
+        const ok = same(empty, ['', '220000']) && same(back, ['Deal one structure', '111000']) && same(opps, [`${D}-opp`, `${D}-opp2`]) && spNotes(D)[0].opportunityId === `${D}-opp`;
         return { ok, detail: { empty, back, opps } };
       });
       await context.close();
@@ -451,11 +482,22 @@ async function main() {
       // Board 14-13 correction: while the selected seller loads, the previous seller's data is still on screen.
       // The autosaved fields are locked with a notice, so editing cannot begin against the wrong record, and
       // unsaved text typed for a seller survives switching away and back.
+      /* Captain 2026-11-30: the Seller Position (counter, Offer Strategy) and the price (Price expectations) are not on
+         screen while a seller loads -- the page renders no deal-bound panel or conversation then -- so "locked" for them
+         is "cannot be edited" (absent or disabled); every field that IS on screen must be disabled. */
       const lockedFields = async () => ({
-        sellerPosition: await sp(page).isDisabled(), structure: await ta(page).s.isDisabled(), closing: await ta(page).c.isDisabled(),
-        title: await ta(page).t.isDisabled(), structureNone: await ta(page).sN.isDisabled(), price: await page.getByTestId('seller-price-position-input').isDisabled(),
+        sellerPosition: await notEditable(sp(page)), structure: await ta(page).s.isDisabled(), closing: await ta(page).c.isDisabled(),
+        title: await ta(page).t.isDisabled(), structureNone: await ta(page).sN.isDisabled(), price: await notEditable(priceField(page)),
         refused: await page.getByTestId('record-seller-price-refused').isDisabled(),
       });
+      /** Once loaded: every field editable again, the price and the counter each checked on its own screen. */
+      const unlockedFields = async () => {
+        await page.getByTestId('sc-nav-price').click(); const price = await priceField(page).isDisabled();
+        await openOffer(page);
+        return { sellerPosition: await sp(page).isDisabled(), structure: await ta(page).s.isDisabled(), closing: await ta(page).c.isDisabled(),
+          title: await ta(page).t.isDisabled(), structureNone: await ta(page).sN.isDisabled(), price, refused: await page.getByTestId('record-seller-price-refused').isDisabled() };
+      };
+      const spShown = async () => ((await sp(page).count()) ? sp(page).inputValue() : null);
       const allTrue = (o) => Object.values(o).every((v) => v === true);
       const allFalse = (o) => Object.values(o).every((v) => v === false);
       const notice = async () => (await page.getByTestId('seller-call-loading-seller').count()) === 1;
@@ -475,17 +517,17 @@ async function main() {
         let fillRefused = false;
         try { await ta(page).c.fill('typed during load', { timeout: 500 }); } catch { fillRefused = true; }
         await page.keyboard.type('zz');
-        const shown = [await ta(page).s.inputValue(), await ta(page).c.inputValue(), await sp(page).inputValue()];
+        const shown = [await ta(page).s.inputValue(), await ta(page).c.inputValue(), await spShown()];
         const during = noteWrites().length - before;
         const ok = allTrue(locked) && /Loading the selected seller\. Answers are locked until their details arrive\./.test(noticeText || '')
-          && fillRefused && same(shown, ['Alpha unsaved draft', '', '123000']) && during === 0;
+          && fillRefused && same(shown.slice(0, 2), ['Alpha unsaved draft', '']) && (shown[2] === '123000' || shown[2] === null) && during === 0;
         return { ok, detail: { locked, noticeText, fillRefused, shown, during } };
       });
       await probe('loading lock: after loading, the fields unlock with the selected seller\'s own (empty) answers; going back restores the first seller\'s unsaved draft (still Not saved yet) and its saved Seller Position; nothing was written for either seller', async () => {
         const before = noteWrites().length;
         await until(page, async () => !(await notice()) && (await page.locator('body').innerText()).includes('Bravo deal'), 'Bravo loaded', 8000);
         slowReads[B] = 0;
-        const unlocked = await lockedFields();
+        const unlocked = await unlockedFields();
         const bravo = [await ta(page).s.inputValue(), await sp(page).inputValue()];
         slowReads[A] = 1500;
         await page.evaluate((to) => window.__iaosNavigate(to), `/contacts/${A}/seller-call`);
@@ -493,9 +535,10 @@ async function main() {
         const lockedBack = allTrue(await lockedFields());
         await until(page, async () => !(await notice()) && (await page.locator('body').innerText()).includes('Alpha deal'), 'Alpha loaded', 8000);
         slowReads[A] = 0;
+        await openOffer(page);
         const alpha = [await ta(page).s.inputValue(), await sp(page).inputValue()];
         const states = [await state(page, 'transaction-assumptions-save-status'), await state(page, 'negotiation-seller-position-save-status')];
-        const ok = allFalse(unlocked) && same(bravo, ['', '']) && lockedBack && same(alpha, ['Alpha unsaved draft', '123000'])
+        const ok = allFalse(unlocked) && same(bravo, ['', '210000']) && lockedBack && same(alpha, ['Alpha unsaved draft', '123000'])
           && same(states, ['unsaved', 'saved']) && (await saveChangesShown(page)) && noteWrites().length === before
           && taNotes(B).length === 0 && spNotes(B).length === 0 && same(spNotes(A).map((n) => n.value), [123000])
           && same(taNotes(A).map((n) => n.transactionStructure.value), ['Alpha structure']);

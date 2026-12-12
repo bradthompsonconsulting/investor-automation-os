@@ -129,12 +129,22 @@ const oppListRow = () => ({
     ...(state.currentOffer === null ? [] : [{ id: IDS.currentOffer, fieldValueNumber: state.currentOffer }]),
   ],
 });
+/* B15-22 / INV-131 selected property: the deal's OWN address fields in GHL, as the single read and the field definitions
+   answer them. The fixture deal's address is its contact's. */
+const P = CONFIG.propertyAnswerFields;
+const DEAL_ADDRESS_FIELDS = [['opportunity.property_street', P.propertyStreet], ['opportunity.property_unit', P.propertyUnit],
+  ['opportunity.property_city', P.propertyCity], ['opportunity.property_state', P.propertyState], ['opportunity.property_zip', P.propertyZip]]
+  .map(([fieldKey, id]) => ({ id, fieldKey, name: fieldKey, dataType: 'TEXT' }));
+const dealAddressFields = (a) => [[P.propertyStreet, a.address1], [P.propertyUnit, a.unit], [P.propertyCity, a.city], [P.propertyState, a.state], [P.propertyZip, a.postalCode]]
+  .filter(([, v]) => v).map(([id, fieldValue]) => ({ id, fieldValue }));
+const isDealFieldDefinitions = (req) => req.kind === 'proxy-other' && /\/customFields\?model=opportunity$/.test(req.path);
 /** The singular GET shape: every dataType under `fieldValue`. */
 const oppSingular = () => ({
   id: OPP, contactId: CONTACT,
   customFields: [
     { id: IDS.oppArv, fieldValue: ARV },
     { id: IDS.assignmentMode, fieldValue: 'Standard Minimum' },
+    ...dealAddressFields(ADDRESS),
     ...(state.currentOffer === null ? [] : [{ id: IDS.currentOffer, fieldValue: state.currentOffer }]),
   ],
 });
@@ -224,12 +234,14 @@ function answer(req) {
     case 'ghl-opportunities': return { status: 200, body: { pipelineId: 'fixture-pipeline', stages: [], opportunities: [oppListRow()] } };
     case 'ghl-underwriting-policy': return { status: 200, body: { values: POLICY_VALUES } };
     case 'ghl-contact-conversations': return { status: 200, body: { messages: [], conversations: [] } };
-    default: return refuse(404, `fixture does not model ${req.kind}`);
+    default:
+      if (isDealFieldDefinitions(req)) return { status: 200, body: { customFields: DEAL_ADDRESS_FIELDS } };
+      return refuse(404, `fixture does not model ${req.kind}`);
   }
 }
 
 module.exports = {
   CONTACT, OPP, FIRST, ARV, REPAIRS, SELLER_PRICE, DISPLAY_ADDRESS, IDS, POLICY_VALUES,
-  reset, classify, answer, precheckWrite, applyWrite,
+  reset, classify, answer, precheckWrite, applyWrite, dealAddressFields, isDealFieldDefinitions, DEAL_ADDRESS_FIELDS,
   get state() { return state; },
 };

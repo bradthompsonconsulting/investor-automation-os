@@ -66,7 +66,7 @@ const { buildDealCalculatorBarCells, buildSpreadStatus, formatWholeDollars, DEAL
 const { buildDealCalculatorInputs } = require(path.join(TMP, 'deal-calculator-inputs.js'));
 
 /** Literal call-site count taken from the finished file, never back-filled from a passing run. */
-const FLOOR = 81;
+const FLOOR = 83;
 let failures = 0;
 let checks = 0;
 
@@ -114,7 +114,7 @@ const UNAVAILABLE_ECONOMICS = computeBoard8Economics(computeUnderwriting(underwr
   check('exactly six cells', cells.length, 6);
   check('cell keys in exact order', cells.map((c) => c.key), ['arv', 'repairs', 'test_price', 'target', 'max', 'spread']);
   check('cell labels in exact order', cells.map((c) => c.label), DEAL_CALC_BAR_LABELS.slice());
-  check('DEAL_CALC_BAR_LABELS matches the required sequence', DEAL_CALC_BAR_LABELS.slice(), ['ARV', 'Repairs', 'Test Price', 'Target', 'Max', 'Spread']);
+  check('DEAL_CALC_BAR_LABELS matches the required sequence', DEAL_CALC_BAR_LABELS.slice(), ['ARV', 'Repairs', 'Considering Offer', 'Target', 'Max', 'Spread']);
 }
 
 // ============================================================
@@ -171,7 +171,10 @@ const UNAVAILABLE_ECONOMICS = computeBoard8Economics(computeUnderwriting(underwr
   const cellsUnavailable = buildDealCalculatorBarCells({ arv: 315000, repairs: 41000, testPrice: null, board8: GOLDEN_ECONOMICS, expectedSpread: unavailableSpread });
   const spreadCell = cellsUnavailable.find((c) => c.key === 'spread');
   check('Spread waits honestly with no Test Price', spreadCell.value.kind, 'waiting');
-  check('Spread reason names Test Price specifically, matching B8-03s own reason text', spreadCell.value.text.toLowerCase().indexOf('test price') >= 0, true);
+  check('Spread waiting text names the Considering Offer (Seller Workspace Part 3)', spreadCell.value.text, 'No Considering Offer entered');
+  check('no user-facing bar text says Test Price', JSON.stringify(cellsUnavailable).toLowerCase().indexOf('test price') < 0, true);
+  const offerTypedNoEconomics = buildDealCalculatorBarCells({ arv: null, repairs: 41000, testPrice: 150000, board8: null, expectedSpread: unavailableSpread });
+  check('Spread does not claim the Considering Offer is missing when it was typed (other inputs pending)', offerTypedNoEconomics.find((c) => c.key === 'spread').value.text, 'Not yet calculated');
 
   const noSpreadComputedYet = buildDealCalculatorBarCells({ arv: 315000, repairs: 41000, testPrice: null, board8: GOLDEN_ECONOMICS, expectedSpread: null });
   check('Spread waits before any ExpectedSpread has been computed at all', noSpreadComputedYet.find((c) => c.key === 'spread').value.kind, 'waiting');
@@ -228,12 +231,12 @@ const UNAVAILABLE_ECONOMICS = computeBoard8Economics(computeUnderwriting(underwr
 
   // Negative.
   check('negative spread is red and names both requirements', run(PS, 190000).text,
-    "Negative spread: this Test Price is $8,637 above the end buyer's maximum price, so there is no assignment spread. Required: the $5,000 standard minimum and the 25% of Buyer Profit spread ($11,813).");
+    "Negative spread: this Considering Offer is $8,637 above the end buyer's maximum price, so there is no assignment spread. Required: the $5,000 standard minimum and the 25% of Buyer Profit spread ($11,813).");
   check('negative in standard mode is red', run(STD, 190000).kind, 'negative');
 
   // Neutral: no implied success.
   const noTest = buildSpreadStatus(GOLDEN_ECONOMICS, computeExpectedSpread({ endBuyerMaxPrice: EBM, referenceKind: 'test_price', referencePrice: null }), { mode: 'standard', requiredSpread: 5000 });
-  check('no Test Price -> neutral, naming the missing input', [noTest.kind, noTest.text], ['neutral', 'No spread check yet: enter a Test Price.']);
+  check('no Test Price -> neutral, naming the missing input', [noTest.kind, noTest.text], ['neutral', 'No spread check yet: enter a Considering Offer.']);
   check('no economics -> neutral', buildSpreadStatus(UNAVAILABLE_ECONOMICS, null, null).kind, 'neutral');
   check('no active requirement -> neutral', buildSpreadStatus(GOLDEN_ECONOMICS, null, null).kind, 'neutral');
 
@@ -269,7 +272,7 @@ const UNAVAILABLE_ECONOMICS = computeBoard8Economics(computeUnderwriting(underwr
   check('missing Repairs and the Manual amount', page(315000, null, MANUAL_EMPTY).text, 'No spread check yet: enter Repairs and the Manual assignment amount.');
   check('missing all three', page(null, null, MANUAL_EMPTY).text, 'No spread check yet: enter ARV, Repairs and the Manual assignment amount.');
   check('a Manual amount of $0 is an amount: not reported missing; the check proceeds to Test Price',
-    n(page(315000, 41000, { mode: 'manual', amount: 0 })), ['neutral', 'No spread check yet: enter a Test Price.']);
+    n(page(315000, 41000, { mode: 'manual', amount: 0 })), ['neutral', 'No spread check yet: enter a Considering Offer.']);
   check('a Manual amount of $0 with a Test Price is checked like any other amount', page(315000, 41000, { mode: 'manual', amount: 0 }, 150000).kind !== 'neutral', true);
   check('Repairs of $0 is a value: only the Manual amount is missing', page(315000, 0, MANUAL_EMPTY).text, 'No spread check yet: enter the Manual assignment amount.');
   check('Standard and 25% modes never mention a Manual amount', [page(null, null, { mode: 'standard' }).text, page(null, null, { mode: 'profit_share' }).text].some((t) => /Manual/.test(t)), false);
@@ -301,7 +304,7 @@ const UNAVAILABLE_ECONOMICS = computeBoard8Economics(computeUnderwriting(underwr
   check('-0.5: cell shows -$1 (halves away from zero)', cell(-0.5), '-$1');
   check('-0.4: a negative fraction stays red', exact(-0.4).kind, 'negative');
   check('-0.4: cell shows $0, never -$0', cell(-0.4), '$0');
-  check('-0.4: text says less than $1 above', exact(-0.4).text, "Negative spread: this Test Price is less than $1 above the end buyer's maximum price, so there is no assignment spread. Required: the $5,000 standard minimum.");
+  check('-0.4: text says less than $1 above', exact(-0.4).text, "Negative spread: this Considering Offer is less than $1 above the end buyer's maximum price, so there is no assignment spread. Required: the $5,000 standard minimum.");
   check('-6,352.50: cell and text agree on $6,353', [cell(-6352.5), exact(-6352.5).text.indexOf('$6,353 above') >= 0], ['-$6,353', true]);
   check('4,999.50 displays $5,000 but is amber', [cell(4999.5), exact(4999.5).kind], ['$5,000', 'short']);
   check('4,999.50: sub-dollar shortfall reads "Less than $1 below"', exact(4999.5).text, 'Less than $1 below the $5,000 standard minimum.');

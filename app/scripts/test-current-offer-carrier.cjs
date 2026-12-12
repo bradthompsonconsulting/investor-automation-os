@@ -314,7 +314,9 @@ const FIELD_ID = 'opp-field-under-test';
   check('the page imports checkCurrentOfferIntegrity from current-offer-carrier',
     /import \{[^}]*checkCurrentOfferIntegrity[^}]*\} from "\.\.\/lib\/current-offer-carrier"/.test(pageSrc), true);
   check('currentOfferIntegrity is derived from latestOutcome and currentOfferFromOpportunity, not re-fetched',
-    /const currentOfferIntegrity = useMemo\(\(\) => \{\s*return checkCurrentOfferIntegrity\(\{\s*agreementReached: latestOutcome\?\.kind === "accept",\s*acceptedValue: latestOutcome\?\.kind === "accept" \? latestOutcome\.snapshot\.currentOffer : null,\s*opportunityValue: currentOfferFromOpportunity,\s*\}\);\s*\}, \[latestOutcome, currentOfferFromOpportunity\]\);/.test(pageSrc),
+    /const currentOfferIntegrity = useMemo\(\(\) => \{\s*return checkCurrentOfferIntegrity\(\{\s*agreementReached: latestOutcome\?\.kind === "accept",\s*acceptedValue: latestOutcome\?\.kind === "accept" \? latestOutcome\.snapshot\.currentOffer : null,\s*opportunityValue: currentOfferOnDeal,\s*\}\);\s*\}, \[latestOutcome, currentOfferOnDeal\]\);/.test(pageSrc)
+      /* B15-05 / INV-104: the deal list's own value, except a save confirmed since that exact list was read. */
+      && /const currentOfferOnDeal: number \| null = savedSinceRead && savedSinceRead\.list === opps \? savedSinceRead\.amount : currentOfferFromOpportunity;/.test(pageSrc),
     true);
   check('a mismatch renders a dedicated warning inside the Agreement Reached banner, gated on !currentOfferIntegrity.ok',
     /\{!currentOfferIntegrity\.ok \? \(\s*<div\s*data-testid="current-offer-integrity-warning"/.test(pageSrc),

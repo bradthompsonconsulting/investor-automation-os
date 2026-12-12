@@ -29,6 +29,9 @@ export function repairApprovalAvailable(runtime: unknown = getRuntimeConfig()): 
 
 export const REPAIR_APPROVAL_SAVE_ENDPOINT = "/.netlify/functions/repair-approval-save";
 export const REPAIR_APPROVAL_STATUS_ENDPOINT = "/.netlify/functions/repair-approval-status";
+/** Bones R3 ACCEPT: the explicit "Check again" (no GHL write; see repair-approval-recheck.ts). */
+export const REPAIR_APPROVAL_RECHECK_ENDPOINT = "/.netlify/functions/repair-approval-recheck";
+export const REPAIR_APPROVAL_CHECK_AGAIN_LABEL = "Check again";
 /** The enabled path's button label: the same words as the existing control (only one of the two ever renders). */
 export const REPAIR_APPROVAL_APPROVE_LABEL = "Approve and save repair total";
 /** Shown while the single save request is in flight (one request: write, then verify in GHL). */
@@ -66,6 +69,8 @@ export async function saveRepairApproval(opportunityId: string, answers: Answers
 export type RepairApprovalStatus =
   | { kind: "checked"; text: string; checkedAt: string; total: number }
   | { kind: "needs_review"; text: string }
+  | { kind: "saving"; text: string }
+  | { kind: "pending_verification"; text: string }
   | { kind: "not_verified"; reason: string; text: string; total: number | null }
   | { kind: "none" }
   | { kind: "unavailable" };
@@ -76,11 +81,31 @@ export async function fetchRepairApprovalStatus(opportunityId: string): Promise<
     const res = await readFetch(`${REPAIR_APPROVAL_STATUS_ENDPOINT}?opportunityId=${encodeURIComponent(opportunityId)}`, { method: "GET" });
     if (!res.ok) return { kind: "unavailable" };
     const body = await res.json();
-    if (body && ["checked", "needs_review", "not_verified", "none"].includes(body.kind)) return body as RepairApprovalStatus;
+    if (body && ["checked", "needs_review", "saving", "pending_verification", "not_verified", "none"].includes(body.kind)) return body as RepairApprovalStatus;
     return { kind: "unavailable" };
   } catch {
     return { kind: "unavailable" };
   }
+}
+
+export type RepairRecheckResult =
+  | { outcome: "checked"; text: string; total: number }
+  | { outcome: "saving" | "pending" | "needs_review" | "none" | "unknown"; text: string }
+  | { outcome: "not_sent"; error: string };
+
+/** One explicit Check again. The server reads and verifies; it never writes to GHL. Any failure is reported as such. */
+export async function recheckRepairApproval(opportunityId: string, requestId: string = crypto.randomUUID()): Promise<RepairRecheckResult> {
+  let res: Response;
+  try {
+    res = await appWriteFetch(REPAIR_APPROVAL_RECHECK_ENDPOINT, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ opportunityId, requestId }) });
+  } catch (e) {
+    if (e instanceof AppWriteSignInRequired) return { outcome: "not_sent", error: "Sign in for application writes before checking again." };
+    return { outcome: "unknown", text: "Repair approval could not be verified" };
+  }
+  const body = await res.json().catch(() => null);
+  if (body && ["checked", "saving", "pending", "needs_review", "none", "unknown"].includes(body.outcome) && typeof body.text === "string") return body as RepairRecheckResult;
+  if (res.status === 401) return { outcome: "not_sent", error: "Sign in for application writes before checking again." };
+  return { outcome: "unknown", text: "Repair approval could not be verified" };
 }
 
 /** Plain-language explanations of the reader's not_verified reasons (Jess, 2026-10-22). A raw reason code is never shown. */

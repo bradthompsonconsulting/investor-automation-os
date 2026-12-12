@@ -86,8 +86,28 @@ type Base = { schema: 1; v: number; epoch: number };
 export type IdleValue = Base & { state: "IDLE"; last: { opId: string; outcome: string } | null; fencedOp: string | null; fencedAt: string | null };
 export type AdmittedValue = Base & { state: "ADMITTED"; op: AuthorityOp };
 export type CompletedValue = Base & { state: "COMPLETED"; op: AuthorityOp; completion: Record<string, unknown>; fencedOp: string | null; fencedAt: string | null };
-export type HeldValue = Base & { state: "HELD_RECOVERY"; op: AuthorityOp; reason: "target_uncertain"; heldAt: string };
-export type AuthorityValue = IdleValue | AdmittedValue | CompletedValue | HeldValue;
+export type HeldReason = "target_uncertain" | "fields_not_sent" | "verify_mismatch";
+export type HeldValue = Base & { state: "HELD_RECOVERY"; op: AuthorityOp; reason: HeldReason; heldAt: string };
+/* Bones R3 ACCEPT (2026-11-22). NOTED: the evidence note was dispatched (definite, usable id) and its id is recorded
+   durably; still OWNED by the save until ownerUntil (op.admittedAt + the ownership window). VERIFY_PENDING: the owner
+   handed off (or an expired NOTED was recovered); `fields` says whether the amount/approval-id PUT was definite, and
+   an expired NOTED always enters as "uncertain" (never inferred definite from time or current values). */
+export type FieldsOutcome = "definite" | "uncertain";
+export type NotedValue = Base & { state: "NOTED"; op: AuthorityOp; noteId: string };
+export type PendingValue = Base & { state: "VERIFY_PENDING"; op: AuthorityOp; noteId: string; reason: string; fields: FieldsOutcome };
+export type AuthorityValue = IdleValue | AdmittedValue | NotedValue | PendingValue | CompletedValue | HeldValue;
+
+/** The ONE local ownership window (Bones R3 ACCEPT): op.admittedAt + configured maximum save duration + 60 s, for
+ *  ADMITTED and NOTED alike. Local ownership/recovery only; a GHL PUT may still land after it. The module stays
+ *  isolated: callers pass the configured window (shared/repair-approval-config repairOwnerWindowMs) as the client's
+ *  `ownerWindowMs`; it may never be shorter than OWNER_WINDOW_FLOOR_MS (the window every existing record was admitted
+ *  under), so no configuration change makes an owner eligible earlier. Parity with the config is pinned by test. */
+export const OWNER_WINDOW_FLOOR_MS = 110_000;
+function ownerUntilMs(op: AuthorityOp, windowMs: number = OWNER_WINDOW_FLOOR_MS): number {   // module-private (B15-05 F8): used only by stillOwned below
+  const t = Date.parse(op.admittedAt);
+  return Number.isFinite(t) ? t + Math.max(windowMs, OWNER_WINDOW_FLOOR_MS) : Infinity;   // an unparseable time never expires early
+}
+const stillOwned = (cfg: { ownerWindowMs: number; now: () => number }, op: AuthorityOp) => cfg.now() <= ownerUntilMs(op, cfg.ownerWindowMs);
 
 /** Deterministic JSON: object keys sorted at every level. */
 export function canonicalJson(value: unknown): string {
@@ -141,8 +161,16 @@ export function parseAuthorityText(text: string): AuthorityValue | null {
       if (!optString(v.fencedOp) || !optString(v.fencedAt)) return null;
       return v as unknown as CompletedValue;
     case "HELD_RECOVERY":
-      if (!exactKeys(v, ["schema", "state", "v", "epoch", "op", "reason", "heldAt"]) || !parseOp(v.op) || v.reason !== "target_uncertain" || !nonEmpty(v.heldAt)) return null;
+      if (!exactKeys(v, ["schema", "state", "v", "epoch", "op", "reason", "heldAt"]) || !parseOp(v.op) || !nonEmpty(v.heldAt)) return null;
+      if (v.reason !== "target_uncertain" && v.reason !== "fields_not_sent" && v.reason !== "verify_mismatch") return null;
       return v as unknown as HeldValue;
+    case "NOTED":
+      if (!exactKeys(v, ["schema", "state", "v", "epoch", "op", "noteId"]) || !parseOp(v.op) || !usableNoteId(v.noteId)) return null;
+      return v as unknown as NotedValue;
+    case "VERIFY_PENDING":
+      if (!exactKeys(v, ["schema", "state", "v", "epoch", "op", "noteId", "reason", "fields"]) || !parseOp(v.op) || !usableNoteId(v.noteId) || !nonEmpty(v.reason)) return null;
+      if (v.fields !== "definite" && v.fields !== "uncertain") return null;
+      return v as unknown as PendingValue;
     default:
       return null;
   }
@@ -159,6 +187,7 @@ type ClientConfig = {
   siteID: string; token: string; apiURL: string | undefined; fetchImpl: typeof fetch; timeoutMs: number; now: () => number;
   /** Absolute deadline on `now`'s clock, or null (no deadline: every limit is infinite). */
   deadline: number | null; minStartMs: number; releaseReserveMs: number; closeReserveMs: number; sendFloorsMs: SendFloors;
+  ownerWindowMs: number;
 };
 const clientConfigs = new WeakMap<object, ClientConfig>();
 
@@ -168,9 +197,9 @@ export type AuthorityClient = { readonly __authorityClient: true };
 export type DeadlineOptions = { deadline?: number; minStartMs?: number; releaseReserveMs?: number; closeReserveMs?: number; sendFloorsMs?: SendFloors };
 const nonNegInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
-export function createAuthorityClient(options: { siteID: string; token: string; apiURL?: string; fetch?: typeof fetch; timeoutMs?: number; now?: () => number } & DeadlineOptions): AuthorityClient {
+export function createAuthorityClient(options: { siteID: string; token: string; apiURL?: string; fetch?: typeof fetch; timeoutMs?: number; now?: () => number; ownerWindowMs?: number } & DeadlineOptions): AuthorityClient {
   if (!isPlainObject(options)) throw new Error("authority client: options required");
-  const allowed = ["siteID", "token", "apiURL", "fetch", "timeoutMs", "now", "deadline", "minStartMs", "releaseReserveMs", "closeReserveMs", "sendFloorsMs"];
+  const allowed = ["siteID", "token", "apiURL", "fetch", "timeoutMs", "now", "deadline", "minStartMs", "releaseReserveMs", "closeReserveMs", "sendFloorsMs", "ownerWindowMs"];
   if (Object.keys(options).some((k) => !allowed.includes(k))) throw new Error("authority client: unsupported option (edge or environment context is never accepted)");
   if (!nonEmpty(options.siteID) || !nonEmpty(options.token)) throw new Error("authority client: siteID and token are both required");
   if (options.apiURL !== undefined && !/^https?:\/\/[^/]+$/.test(options.apiURL)) throw new Error("authority client: apiURL must be an origin");
@@ -186,12 +215,15 @@ export function createAuthorityClient(options: { siteID: string; token: string; 
   const releaseReserveMs = options.releaseReserveMs ?? 0;
   const closeReserveMs = options.closeReserveMs ?? 0;
   const sendFloorsMs = options.sendFloorsMs ?? { note: 0, fields: 0 };
+  const ownerWindowMs = options.ownerWindowMs ?? OWNER_WINDOW_FLOOR_MS;
+  if (!Number.isSafeInteger(ownerWindowMs) || ownerWindowMs < OWNER_WINDOW_FLOOR_MS) throw new Error("authority client: ownership window below its floor");
   if (!nonNegInt(minStartMs) || minStartMs < 1 || !nonNegInt(releaseReserveMs) || !nonNegInt(closeReserveMs)) throw new Error("authority client: invalid deadline reserve");
   if (!isPlainObject(sendFloorsMs) || !exactKeys(sendFloorsMs, ["note", "fields"]) || !nonNegInt(sendFloorsMs.note) || !nonNegInt(sendFloorsMs.fields)) throw new Error("authority client: invalid send floors");
   const client = Object.freeze({ __authorityClient: true as const });
   clientConfigs.set(client, {
     siteID: options.siteID, token: options.token, apiURL: options.apiURL, fetchImpl, timeoutMs, now,
     deadline, minStartMs, releaseReserveMs, closeReserveMs, sendFloorsMs: Object.freeze({ note: sendFloorsMs.note, fields: sendFloorsMs.fields }),
+    ownerWindowMs,
   });
   return client;
 }
@@ -372,7 +404,7 @@ export async function openAdmission(client: AuthorityClient, scope: string, inte
   const key = authorityKey(scope);
   const r = await strongRead(cfg, key, readLimit(cfg, writeCapMs(cfg))); // its CAS keeps its full cap
   if (r.kind === "unreadable") return { kind: "unreadable" };
-  if (r.kind === "present" && (r.value.state === "ADMITTED" || r.value.state === "HELD_RECOVERY")) return { kind: "refused", reason: "scope_blocked" };
+  if (r.kind === "present" && (r.value.state === "ADMITTED" || r.value.state === "NOTED" || r.value.state === "VERIFY_PENDING" || r.value.state === "HELD_RECOVERY")) return { kind: "refused", reason: "scope_blocked" };
   const prev = r.kind === "present" ? r.value : null;
   const op: AuthorityOp = {
     opId: randomUUID(),
@@ -492,6 +524,9 @@ export const READER_TEXT = Object.freeze({
   checked: (iso: string) => `Recorded repair approval — checked as of ${iso}`,
   needsReview: "Repair save needs review. Do not retry this approval.",
   notVerified: "Repair approval could not be verified",
+  /* Bones R3 ACCEPT wording (final contract). */
+  saving: "Saving repair estimate…",
+  pendingVerification: "Verification pending",
 });
 
 // ------------------------------------------------------------- transports ---
@@ -610,6 +645,13 @@ type AdmissionState = {
   inFlight: boolean;
   holdReason: string | null;
   closed: boolean;
+  /* Bones R3 ACCEPT (D3): the owning admission's CURRENT binding -- ADMITTED at eAdm, then NOTED at the etag the
+     note-record CAS returned (updated safely after it). `concluded`: the owner handed off or labelled the record,
+     which ends its dispatch rights synchronously (an already-sent PUT is not cancelled). */
+  aState: "ADMITTED" | "NOTED";
+  eCur: string;
+  noteRecordTried: boolean;
+  concluded: boolean;
 };
 type AdmissionRecord = { b: Binding; st: AdmissionState };
 const admissions = new WeakMap<object, AdmissionRecord>();
@@ -620,17 +662,19 @@ export type AdmissionHandle = { readonly __admission: true };
 function issueAdmission(client: object, cfg: ClientConfig, scope: string, key: string, op: AuthorityOp, eAdm: string): AdmissionHandle {
   const handle = Object.freeze(Object.create(null)) as AdmissionHandle;
   const b: Binding = Object.freeze({ client, cfg, scope, key, opId: op.opId, eAdm, P: op.expectedResultHash, op: Object.freeze({ ...op, target: Object.freeze({ ...op.target }) }) });
-  admissions.set(handle, { b, st: { dispatch: "NONE", haltedAt: null, transport: null, createdNoteId: null, verify: "IDLE", passes: 0, firstPassStart: 0, inFlight: false, holdReason: null, closed: false } });
+  admissions.set(handle, { b, st: { dispatch: "NONE", haltedAt: null, transport: null, createdNoteId: null, verify: "IDLE", passes: 0, firstPassStart: 0, inFlight: false, holdReason: null, closed: false, aState: "ADMITTED", eCur: eAdm, noteRecordTried: false, concluded: false } });
   return handle;
 }
 
-/** A strong read showing exactly this admission: ADMITTED(op) at ETag eAdm with expectedResultHash P. */
-type AuthorityCheck = { kind: "ok"; value: AdmittedValue } | { kind: "changed" } | { kind: "unreadable" };
-async function readOwnAdmission(b: Binding, limitAt: number): Promise<AuthorityCheck> {
+/** A strong read showing exactly this admission in its CURRENT binding: st.aState (ADMITTED, then NOTED) at st.eCur,
+ *  for this op with expectedResultHash P. */
+type AuthorityCheck = { kind: "ok"; value: AdmittedValue | NotedValue; etag: string; text: string } | { kind: "changed" } | { kind: "unreadable" };
+async function readOwnAdmission(rec: AdmissionRecord, limitAt: number): Promise<AuthorityCheck> {
+  const { b, st } = rec;
   const r = await strongRead(b.cfg, b.key, limitAt);
   if (r.kind === "unreadable") return { kind: "unreadable" };
-  if (r.kind !== "present" || r.value.state !== "ADMITTED" || r.etag !== b.eAdm || r.value.op.opId !== b.opId || r.value.op.expectedResultHash !== b.P) return { kind: "changed" };
-  return { kind: "ok", value: r.value };
+  if (r.kind !== "present" || r.value.state !== st.aState || r.etag !== st.eCur || r.value.op.opId !== b.opId || r.value.op.expectedResultHash !== b.P) return { kind: "changed" };
+  return { kind: "ok", value: r.value as AdmittedValue | NotedValue, etag: r.etag, text: r.text };
 }
 
 /** The payload must be exactly the one admitted: digest P and the admitted identity fields. */
@@ -671,12 +715,15 @@ function dispatchKind(admission: unknown, kind: "note" | "fields", transport: un
   if (!p) return Promise.resolve({ kind: "refused", reason: "payload_mismatch" });
   const need: DispatchState = kind === "note" ? "NONE" : "NOTE_DEFINITE";
   if (st.dispatch !== need) return Promise.resolve({ kind: "refused", reason: `state_${st.dispatch.toLowerCase()}` });
+  if (st.concluded) return Promise.resolve({ kind: "refused", reason: "concluded" });
+  // R3: the fields are NEVER sent unless the note id is durably recorded (NOTED confirmed).
+  if (kind === "fields" && st.aState !== "NOTED") return Promise.resolve({ kind: "refused", reason: "note_not_recorded" });
   const reserved: DispatchState = kind === "note" ? "NOTE_RESERVED" : "FIELDS_RESERVED";
   st.dispatch = reserved; // reservation: synchronous, before any await
   if (kind === "note") st.transport = tObj as object;
   return (async (): Promise<DispatchResult> => {
     // The note's D1 read cannot use the release reserve; the fields' D1 read cannot use the CLOSE reserve.
-    const d1 = await readOwnAdmission(b, readLimit(b.cfg, kind === "note" ? b.cfg.releaseReserveMs : b.cfg.closeReserveMs));
+    const d1 = await readOwnAdmission(rec, readLimit(b.cfg, kind === "note" ? b.cfg.releaseReserveMs : b.cfg.closeReserveMs));
     if (d1.kind !== "ok") {
       if (st.dispatch === reserved) { st.dispatch = "HALTED_NOT_SENT"; st.haltedAt = kind; }
       return { kind: "not_sent", reason: d1.kind === "unreadable" ? "d1_unreadable" : "d1_authority_changed" };
@@ -749,12 +796,13 @@ type PassOutcome = { kind: "match"; observed: Observed } | { kind: "missing"; re
  * zero entries for a binding field (missing_field) and/or a 404 for the
  * created note (missing_evidence), with nothing else contradicting.
  */
-async function verifyPass(b: Binding, t: TransportConfig, p: RepairPayload, createdNoteId: string | null): Promise<PassOutcome> {
+async function verifyPass(rec: AdmissionRecord, t: TransportConfig, p: RepairPayload, createdNoteId: string | null): Promise<PassOutcome> {
+  const { b } = rec;
   if (!usableNoteId(createdNoteId)) return { kind: "terminal", reason: "mismatch" }; // unreachable: FIELDS_DEFINITE implies a bound id
   // Every read in a pass is limited to the deadline less the CLOSE reserve.
   const limitAt = readLimit(b.cfg, b.cfg.closeReserveMs);
   const gate = gateFor(b.cfg, b.cfg.closeReserveMs);
-  const a1 = await readOwnAdmission(b, limitAt);
+  const a1 = await readOwnAdmission(rec, limitAt);
   if (a1.kind !== "ok") return { kind: "terminal", reason: a1.kind === "unreadable" ? "unreadable" : "authority_changed" };
   let missing: string | null = null;
 
@@ -783,7 +831,7 @@ async function verifyPass(b: Binding, t: TransportConfig, p: RepairPayload, crea
     if (e.opId !== b.opId || e.admittedAt !== b.op.admittedAt || pe !== b.P || e.digestLine !== pe || pe !== payloadDigest(p)) return { kind: "terminal", reason: "mismatch" };
   }
 
-  const a2 = await readOwnAdmission(b, limitAt);
+  const a2 = await readOwnAdmission(rec, limitAt);
   if (a2.kind !== "ok") return { kind: "terminal", reason: a2.kind === "unreadable" ? "unreadable" : "authority_changed" };
   if (missing) return { kind: "missing", reason: missing };
   return { kind: "match", observed: { observedId: b.opId, observedTotal: p.total, noteId: createdNoteId } };
@@ -811,6 +859,7 @@ export function verifyRepairTarget(admission: AdmissionHandle, payload: RepairPa
   if (!rec) return Promise.resolve({ kind: "refused", reason: "unknown_admission" });
   const { b, st } = rec;
   if (st.dispatch !== "FIELDS_DEFINITE") return Promise.resolve({ kind: "refused", reason: st.dispatch === "UNCERTAIN" ? "target_uncertain" : `state_${st.dispatch.toLowerCase()}` });
+  if (st.concluded || st.aState !== "NOTED") return Promise.resolve({ kind: "refused", reason: "concluded" });
   if (st.verify === "HOLD") return Promise.resolve({ kind: "refused", reason: "held" });
   if (st.verify === "VERIFIED") return Promise.resolve({ kind: "refused", reason: "already_verified" });
   if (st.inFlight) return Promise.resolve({ kind: "refused", reason: "pass_in_flight" });
@@ -829,7 +878,7 @@ export function verifyRepairTarget(admission: AdmissionHandle, payload: RepairPa
   st.inFlight = true;
   return (async (): Promise<VerifyResult> => {
     let out: PassOutcome;
-    try { out = await verifyPass(b, t, p, st.createdNoteId); } finally { st.inFlight = false; }
+    try { out = await verifyPass(rec, t, p, st.createdNoteId); } finally { st.inFlight = false; }
     if (out.kind === "terminal") { st.verify = "HOLD"; st.holdReason = out.reason; return { kind: "hold", reason: out.reason }; }
     if (out.kind === "missing") {
       const nextStartWouldFit = st.passes < VERIFY_MAX_PASSES && b.cfg.now() < st.firstPassStart + VERIFY_WINDOW_MS;
@@ -847,9 +896,11 @@ export function verifyRepairTarget(admission: AdmissionHandle, payload: RepairPa
 
 // ------------------------------------------------------------------ CLOSE ---
 
-export type CloseResult = { kind: "committed"; etag: string } | { kind: "refused"; reason: string } | { kind: "not_sent" } | { kind: "unreadable" } | { kind: "ambiguous" };
+export type CloseResult = { kind: "committed"; etag: string } | { kind: "refused"; reason: string } | { kind: "not_sent" } | { kind: "unreadable" } | { kind: "ambiguous" } | { kind: "fenced" } | { kind: "unknown" };
 
-/** ADMITTED(op, eAdm) -> COMPLETED(op), single-use token only; op copied from its own strong read. */
+/** NOTED(op, eCur) -> COMPLETED(op), single-use token only; op copied from its own strong read. An ambiguous CAS is
+ *  classified by one strong read (landed -> committed; still possible -> ONE fence NOTED -> NOTED, reported
+ *  "fenced" = pending, never checked; anything else -> unknown / changed). */
 export function closeVerified(token: VerificationToken, ...extra: unknown[]): Promise<CloseResult> {
   if (extra.length) return Promise.resolve({ kind: "refused", reason: "unexpected_argument" });
   const tk = typeof token === "object" && token !== null ? tokens.get(token) : undefined;
@@ -857,27 +908,278 @@ export function closeVerified(token: VerificationToken, ...extra: unknown[]): Pr
   if (tk.used) return Promise.resolve({ kind: "refused", reason: "token_used" });
   tk.used = true; // single use: consumed synchronously
   const { b, st } = tk.rec;
-  if (st.closed || st.dispatch !== "FIELDS_DEFINITE" || st.verify !== "VERIFIED") return Promise.resolve({ kind: "refused", reason: "state_changed" });
+  if (st.closed || st.concluded || st.aState !== "NOTED" || st.dispatch !== "FIELDS_DEFINITE" || st.verify !== "VERIFIED") return Promise.resolve({ kind: "refused", reason: "state_changed" });
   const t = st.transport ? transports.get(st.transport) : undefined;
   if (!t || t.mode !== tk.mode || !modesMatch(b.cfg, t)) return Promise.resolve({ kind: "refused", reason: "transport_mode_mismatch" });
   return (async (): Promise<CloseResult> => {
     const r = await strongRead(b.cfg, b.key, readLimit(b.cfg, writeCapMs(b.cfg))); // its CAS keeps its full cap
     if (r.kind === "unreadable") return { kind: "unreadable" };
-    if (r.kind !== "present" || r.value.state !== "ADMITTED" || r.etag !== b.eAdm || r.value.op.opId !== b.opId || r.value.op.expectedResultHash !== b.P) return { kind: "refused", reason: "authority_changed" };
+    if (r.kind !== "present" || r.value.state !== "NOTED" || r.etag !== st.eCur || r.value.op.opId !== b.opId || r.value.op.expectedResultHash !== b.P) return { kind: "refused", reason: "authority_changed" };
     const cur = r.value;
     const next: CompletedValue = {
       schema: 1, state: "COMPLETED", v: cur.v + 1, epoch: cur.epoch + 1, op: cur.op,
       completion: { observedId: tk.observed.observedId, observedTotal: tk.observed.observedTotal, noteId: tk.observed.noteId, verifiedAt: new Date().toISOString() },
       fencedOp: null, fencedAt: null,
     };
-    const w = await conditionalWrite(b.cfg, b.key, canonicalJson(next), { onlyIfMatch: r.etag });
+    const text = canonicalJson(next);
+    const w = await conditionalWrite(b.cfg, b.key, text, { onlyIfMatch: r.etag });
     switch (w.kind) {
       case "committed": st.closed = true; return { kind: "committed", etag: w.etag };
       case "conflict": return { kind: "refused", reason: "raced" };
       case "not_sent": return { kind: "not_sent" };
-      case "ambiguous": return { kind: "ambiguous" };
+      case "ambiguous": {
+        st.closed = true;   // no second close attempt from this owner, whatever the classification says
+        const c = await settleUncertain(b.cfg, b.key, text, { etag: r.etag, value: r.value });
+        if (c.kind === "landed") return { kind: "committed", etag: c.etag };
+        if (c.kind === "fenced") { st.eCur = c.etag; return { kind: "fenced" }; }
+        return { kind: "unknown" };
+      }
     }
   })();
+}
+
+// ------------------------------------------- R3: uncertain CAS settlement ---
+
+type Settle = { kind: "landed"; etag: string } | { kind: "fenced"; etag: string } | { kind: "changed"; value: AuthorityValue | null } | { kind: "unknown" };
+const fenceOf = (v: AuthorityValue): AuthorityValue => ({ ...v, v: v.v + 1, epoch: v.epoch + 1 }) as AuthorityValue;
+
+/**
+ * Bones R3 ACCEPT (D3): an ambiguous CAS is resolved by RE-READING the authority record -- one strong read:
+ *   our exact attempted text            -> landed (committed);
+ *   the precondition still at its etag  -> ONE fence: the SAME state, content unchanged, at v+1 (the state kind never
+ *                                          changes), so the late write can no longer land; an ambiguous fence is
+ *                                          classified by one more read and is otherwise UNKNOWN, never success;
+ *   anything else                       -> changed (the caller acts only on what the record now says);
+ *   unreadable                          -> unknown.
+ * At most 2 strong reads and 1 fence CAS. No loop, no second fence.
+ */
+async function settleUncertain(cfg: ClientConfig, key: string, attemptedText: string, pre: { etag: string; value: AuthorityValue }): Promise<Settle> {
+  const r = await strongRead(cfg, key, readLimit(cfg, writeCapMs(cfg)));
+  if (r.kind === "unreadable") return { kind: "unknown" };
+  if (r.kind === "present" && r.text === attemptedText) return { kind: "landed", etag: r.etag };
+  if (!(r.kind === "present" && r.etag === pre.etag)) return { kind: "changed", value: r.kind === "present" ? r.value : null };
+  const fenceText = canonicalJson(fenceOf(pre.value));
+  const w = await conditionalWrite(cfg, key, fenceText, { onlyIfMatch: pre.etag });
+  if (w.kind === "committed") return { kind: "fenced", etag: w.etag };
+  if (w.kind !== "ambiguous") return { kind: "unknown" };
+  const r2 = await strongRead(cfg, key, readLimit(cfg, 0));
+  if (r2.kind === "present" && r2.text === fenceText) return { kind: "fenced", etag: r2.etag };
+  if (r2.kind === "present" && r2.text === attemptedText) return { kind: "landed", etag: r2.etag };
+  return { kind: "unknown" };
+}
+
+// ------------------------------------------- R3: the save's own transitions ---
+
+export type RecordNoteResult = { kind: "recorded" } | { kind: "not_recorded"; reason: string } | { kind: "refused"; reason: string };
+
+/**
+ * Owner only, at most once, right after a DEFINITE note POST with a usable id: ADMITTED(op, eCur) -> NOTED(op, noteId).
+ * On success the owning binding moves to NOTED at the returned etag. Not recorded (refused, conflict, not sent,
+ * fenced, changed or unknown) stops the save: the fields are never sent, and the record stays ADMITTED (Saving within
+ * the window, then Needs review -- ruling case 1).
+ */
+export function recordNote(admission: AdmissionHandle, ...extra: unknown[]): Promise<RecordNoteResult> {
+  if (extra.length) return Promise.resolve({ kind: "refused", reason: "unexpected_argument" });
+  const rec = typeof admission === "object" && admission !== null ? admissions.get(admission) : undefined;
+  if (!rec) return Promise.resolve({ kind: "refused", reason: "unknown_admission" });
+  const { b, st } = rec;
+  if (st.dispatch !== "NOTE_DEFINITE" || !usableNoteId(st.createdNoteId)) return Promise.resolve({ kind: "refused", reason: `state_${st.dispatch.toLowerCase()}` });
+  if (st.noteRecordTried || st.concluded || st.aState !== "ADMITTED") return Promise.resolve({ kind: "refused", reason: "already_tried" });
+  st.noteRecordTried = true; // at most once: synchronous, before any await
+  const noteId = st.createdNoteId as string;
+  return (async (): Promise<RecordNoteResult> => {
+    const own = await readOwnAdmission(rec, readLimit(b.cfg, writeCapMs(b.cfg)));
+    if (own.kind !== "ok") return { kind: "not_recorded", reason: own.kind === "unreadable" ? "unreadable" : "authority_changed" };
+    const cur = own.value as AdmittedValue;
+    const next: NotedValue = { schema: 1, state: "NOTED", v: cur.v + 1, epoch: cur.epoch + 1, op: cur.op, noteId };
+    const text = canonicalJson(next);
+    const w = await conditionalWrite(b.cfg, b.key, text, { onlyIfMatch: own.etag });
+    if (w.kind === "committed") { st.aState = "NOTED"; st.eCur = w.etag; return { kind: "recorded" }; }
+    if (w.kind !== "ambiguous") return { kind: "not_recorded", reason: w.kind };
+    const c = await settleUncertain(b.cfg, b.key, text, { etag: own.etag, value: cur });
+    if (c.kind === "landed") { st.aState = "NOTED"; st.eCur = c.etag; return { kind: "recorded" }; }
+    if (c.kind === "fenced") st.eCur = c.etag; // still ADMITTED, at the fence's etag
+    st.concluded = true;
+    return { kind: "not_recorded", reason: `note_record_${c.kind}` };
+  })();
+}
+
+export type ConcludeResult =
+  | { kind: "concluded"; state: "VERIFY_PENDING" | "HELD_RECOVERY" }
+  | { kind: "kept_noted"; reason: string }   // the record stays NOTED (recoverable once the window expires)
+  | { kind: "unknown" }
+  | { kind: "refused"; reason: string };
+
+/**
+ * Owner only, at most once: NOTED(op, eCur) -> VERIFY_PENDING{reason, fields} (explicit hand-off), or ->
+ * HELD_RECOVERY{fields_not_sent} when the fields were provably never sent. Ends the owner's dispatch rights
+ * synchronously; it does not cancel an already-sent PUT.
+ */
+export function concludeOwner(admission: AdmissionHandle, to: { state: "VERIFY_PENDING"; reason: string; fields: FieldsOutcome } | { state: "HELD_RECOVERY"; reason: "fields_not_sent" }, ...extra: unknown[]): Promise<ConcludeResult> {
+  if (extra.length) return Promise.resolve({ kind: "refused", reason: "unexpected_argument" });
+  const rec = typeof admission === "object" && admission !== null ? admissions.get(admission) : undefined;
+  if (!rec) return Promise.resolve({ kind: "refused", reason: "unknown_admission" });
+  const { b, st } = rec;
+  if (st.concluded || st.closed || st.aState !== "NOTED") return Promise.resolve({ kind: "refused", reason: "not_owner_noted" });
+  if (st.dispatch === "FIELDS_RESERVED" || st.dispatch === "FIELDS_SENDING") return Promise.resolve({ kind: "refused", reason: "fields_in_flight" });
+  if (!isPlainObject(to) || (to.state === "VERIFY_PENDING" ? !nonEmpty(to.reason) || (to.fields !== "definite" && to.fields !== "uncertain") : to.reason !== "fields_not_sent")) return Promise.resolve({ kind: "refused", reason: "refused_input" });
+  st.concluded = true; // synchronous: no further dispatch, verify or close by this owner
+  return (async (): Promise<ConcludeResult> => {
+    const own = await readOwnAdmission(rec, readLimit(b.cfg, writeCapMs(b.cfg)));
+    if (own.kind !== "ok") return own.kind === "unreadable" ? { kind: "unknown" } : { kind: "kept_noted", reason: "authority_changed" };
+    const cur = own.value as NotedValue;
+    const next: AuthorityValue = to.state === "VERIFY_PENDING"
+      ? { schema: 1, state: "VERIFY_PENDING", v: cur.v + 1, epoch: cur.epoch + 1, op: cur.op, noteId: cur.noteId, reason: to.reason, fields: to.fields }
+      : { schema: 1, state: "HELD_RECOVERY", v: cur.v + 1, epoch: cur.epoch + 1, op: cur.op, reason: "fields_not_sent", heldAt: new Date().toISOString() };
+    const text = canonicalJson(next);
+    const w = await conditionalWrite(b.cfg, b.key, text, { onlyIfMatch: own.etag });
+    if (w.kind === "committed") return { kind: "concluded", state: to.state };
+    if (w.kind !== "ambiguous") return { kind: "kept_noted", reason: w.kind };
+    const c = await settleUncertain(b.cfg, b.key, text, { etag: own.etag, value: cur });
+    if (c.kind === "landed") return { kind: "concluded", state: to.state };
+    if (c.kind === "fenced") return { kind: "kept_noted", reason: "fenced" };
+    return { kind: "unknown" };
+  })();
+}
+
+// ------------------------------------------------ R3: Check again (explicit) ---
+
+export type RecheckResult =
+  | { kind: "completed" }          // the record is COMPLETED (by this recheck or before it); the caller must still run readRepairApproval
+  | { kind: "saving" }             // the original save still owns the operation: no mutation
+  | { kind: "pending"; reason: string }
+  | { kind: "needs_review" }
+  | { kind: "none" }
+  | { kind: "unknown" }
+  | { kind: "refused"; reason: string };
+
+type Binding3 = { kind: "exact"; total: number } | { kind: "stale"; why: string } | { kind: "third"; why: string };
+
+/** The raw opportunity field value exactly as the save's prior-value read takes it (ghl-write-boundary fieldValue). */
+function rawPrior(fields: unknown, id: string): { ok: true; value: unknown } | { ok: false } {
+  if (!Array.isArray(fields)) return { ok: false };
+  const entries = fields.filter((f) => isPlainObject(f) && f.id === id);
+  if (entries.length > 1) return { ok: false };
+  if (!entries.length) return { ok: true, value: null };
+  if (!Object.prototype.hasOwnProperty.call(entries[0], "fieldValue")) return { ok: false };
+  return { ok: true, value: (entries[0] as Record<string, unknown>).fieldValue };
+}
+/** The save's preconditionDigest (repair-approval-integration), reproduced. Module-private (B15-05 F8): used only by
+ *  reverifyPending's stale check below. Parity with the save's digest is pinned through the public path by
+ *  test-repair-approval-integration R3-P (populated priors, $0, cents, null and absent approval id). */
+function priorDigest(contactId: string, priorRepairEstimate: unknown, priorApprovalId: unknown): string {
+  return createHash("sha256").update(canonicalJson({ contactId, priorRepairEstimate: priorRepairEstimate ?? null, priorApprovalId: priorApprovalId ?? null }), "utf8").digest("hex");
+}
+
+/**
+ * The full readback binding for a recorded operation (Bones R3 ACCEPT): contact, deal, operation, admission time,
+ * recorded note id, payload digest, exact total and approval-id field, strict parsers, exactly-one field rules.
+ * exact -> may verify; stale -> GHL may not have settled (absent, 404, unreadable, or the deal still at its PRIOR
+ * values); third -> contradicting evidence.
+ */
+function bindingOf(op: AuthorityOp, noteId: string, o: Record<string, unknown> | null, nt: NoteRead, t: TransportConfig): Binding3 {
+  if (!o) return { kind: "stale", why: "opportunity_unreadable" };
+  if (o.id !== op.target.opportunityId || o.contactId !== op.target.contactId) return { kind: "third", why: "opportunity_mismatch" };
+  if (nt.kind === "not_found") return { kind: "stale", why: "note_not_found" };
+  if (nt.kind === "unreadable") return { kind: "stale", why: "note_unreadable" };
+  if (nt.kind === "mismatch") return { kind: "third", why: "note_mismatch" };
+  const e = parseEvidence(nt.body);
+  if (!e) return { kind: "third", why: "note_text" };
+  const pe = payloadDigest(e.payload);
+  if (pe !== op.expectedResultHash || e.digestLine !== pe || e.opId !== op.opId || e.admittedAt !== op.admittedAt
+    || e.payload.opportunityId !== op.target.opportunityId || e.payload.contactId !== op.target.contactId || e.payload.operator !== op.operator) return { kind: "third", why: "note_binding" };
+  void noteId;
+  const total = e.payload.total;
+  const est = readExactlyOneField(o.customFields, t.fieldIds.repairEstimate, "number");
+  const appr = readExactlyOneField(o.customFields, t.fieldIds.repairApprovalId, "string");
+  if (est.kind === "one" && appr.kind === "one" && est.value === total && appr.value === op.opId) return { kind: "exact", total };
+  if (est.kind === "duplicate" || appr.kind === "duplicate") return { kind: "third", why: "duplicate_field" };
+  const pEst = rawPrior(o.customFields, t.fieldIds.repairEstimate), pAppr = rawPrior(o.customFields, t.fieldIds.repairApprovalId);
+  if (pEst.ok && pAppr.ok && priorDigest(op.target.contactId, pEst.value, pAppr.value) === op.preconditionDigest) return { kind: "stale", why: "prior_values" };
+  if (est.kind === "none" || appr.kind === "none") return { kind: "stale", why: "field_missing" };
+  return { kind: "third", why: "field_value" };
+}
+
+/**
+ * Check again (Bones R3 ACCEPT). Explicit only; NEVER a GHL write and never a TARGET write of any kind.
+ *   absent / IDLE -> none; COMPLETED -> completed (the caller reports via readRepairApproval's full validation);
+ *   HELD_RECOVERY -> needs_review; ADMITTED -> saving within the window, else needs_review (ruling case 1: no note
+ *   id is established -- no note-list discovery, no guessed id, nothing clears it);
+ *   NOTED within the window -> saving (no mutation); NOTED past it -> hand-off CAS to VERIFY_PENDING{owner_expired,
+ *   fields "uncertain"} (never inferred definite), then verify;
+ *   VERIFY_PENDING -> one GHL GET of the deal and one of the recorded note: exact -> CAS to COMPLETED; otherwise
+ *   pending (fields uncertain: ANY mismatch, ruling case 2), or with fields definite: stale -> pending, third ->
+ *   CAS to HELD_RECOVERY{verify_mismatch}.
+ * Every CAS's precondition is the etag of a validated strong read; every ambiguous CAS goes through settleUncertain.
+ */
+export async function reverifyPending(client: AuthorityClient, transport: TargetTransport, scope: string, opportunityId: string, ...extra: unknown[]): Promise<RecheckResult> {
+  if (extra.length) return { kind: "refused", reason: "unexpected_argument" };
+  const cfg = clientConfigs.get(client as object);
+  const t = typeof transport === "object" && transport !== null ? transports.get(transport) : undefined;
+  if (!cfg || !t || !nonEmpty(scope) || !nonEmpty(opportunityId)) return { kind: "refused", reason: "refused_input" };
+  if (!modesMatch(cfg, t)) return { kind: "refused", reason: "transport_mode_mismatch" };
+  const key = authorityKey(scope);
+  const a = await strongRead(cfg, key, readLimit(cfg, writeCapMs(cfg)));
+  if (a.kind === "unreadable") return { kind: "unknown" };
+  if (a.kind === "absent" || a.value.state === "IDLE") return { kind: "none" };
+  const v0 = a.value;
+  if (v0.op.target.opportunityId !== opportunityId) return { kind: "refused", reason: "scope_mismatch" };
+  if (v0.state === "COMPLETED") return { kind: "completed" };
+  if (v0.state === "HELD_RECOVERY") return { kind: "needs_review" };
+  if (v0.state === "ADMITTED") return stillOwned(cfg, v0.op) ? { kind: "saving" } : { kind: "needs_review" };
+  let cur: PendingValue; let etag: string;
+  if (v0.state === "NOTED") {
+    if (stillOwned(cfg, v0.op)) return { kind: "saving" };
+    const next: PendingValue = { schema: 1, state: "VERIFY_PENDING", v: v0.v + 1, epoch: v0.epoch + 1, op: v0.op, noteId: v0.noteId, reason: "owner_expired", fields: "uncertain" };
+    const text = canonicalJson(next);
+    const w = await conditionalWrite(cfg, key, text, { onlyIfMatch: a.etag });
+    if (w.kind === "committed") { cur = next; etag = w.etag; }
+    else if (w.kind === "ambiguous") {
+      const c = await settleUncertain(cfg, key, text, { etag: a.etag, value: v0 });
+      if (c.kind !== "landed") return c.kind === "fenced" ? { kind: "pending", reason: "handoff_fenced" } : { kind: "unknown" };
+      cur = next; etag = c.etag;
+    } else return w.kind === "not_sent" ? { kind: "pending", reason: "handoff_not_sent" } : { kind: "unknown" };
+  } else { cur = v0; etag = a.etag; }
+
+  const gate = gateFor(cfg, writeCapMs(cfg));
+  const opp = await ghlCall(t, "GET", `/opportunities/${encodeURIComponent(cur.op.target.opportunityId)}`, undefined, gate);
+  const o = opp.status === 200 && isPlainObject(opp.json) && isPlainObject(opp.json.opportunity) ? opp.json.opportunity : null;
+  const nt = await readNoteById(t, cur.op.target.contactId, cur.noteId, gate);
+  const m = bindingOf(cur.op, cur.noteId, o, nt, t);
+
+  if (m.kind === "exact") {
+    const done: CompletedValue = { schema: 1, state: "COMPLETED", v: cur.v + 1, epoch: cur.epoch + 1, op: cur.op,
+      completion: { observedId: cur.op.opId, observedTotal: m.total, noteId: cur.noteId, verifiedAt: new Date().toISOString() }, fencedOp: null, fencedAt: null };
+    const text = canonicalJson(done);
+    const w = await conditionalWrite(cfg, key, text, { onlyIfMatch: etag });
+    if (w.kind === "committed") return { kind: "completed" };
+    if (w.kind === "ambiguous") {
+      const c = await settleUncertain(cfg, key, text, { etag, value: cur });
+      if (c.kind === "landed") return { kind: "completed" };
+      if (c.kind === "changed" && c.value?.state === "COMPLETED" && c.value.op.opId === cur.op.opId) return { kind: "completed" };
+      return c.kind === "fenced" ? { kind: "pending", reason: "close_fenced" } : { kind: "unknown" };
+    }
+    if (w.kind === "conflict") {
+      // Another press (or writer) moved the record first: one read, and report only what it now says.
+      const r2 = await strongRead(cfg, key, readLimit(cfg, 0));
+      if (r2.kind === "present" && r2.value.state === "COMPLETED" && r2.value.op.opId === cur.op.opId) return { kind: "completed" };
+      if (r2.kind === "present" && r2.value.state === "HELD_RECOVERY") return { kind: "needs_review" };
+      return r2.kind === "present" && r2.value.state === "VERIFY_PENDING" ? { kind: "pending", reason: "raced" } : { kind: "unknown" };
+    }
+    return w.kind === "not_sent" ? { kind: "pending", reason: "close_not_sent" } : { kind: "unknown" };
+  }
+  if (cur.fields === "uncertain" || m.kind === "stale") return { kind: "pending", reason: m.why };
+  // fields definite AND contradicting evidence: needs review
+  const held: HeldValue = { schema: 1, state: "HELD_RECOVERY", v: cur.v + 1, epoch: cur.epoch + 1, op: cur.op, reason: "verify_mismatch", heldAt: new Date().toISOString() };
+  const text = canonicalJson(held);
+  const w = await conditionalWrite(cfg, key, text, { onlyIfMatch: etag });
+  if (w.kind === "committed") return { kind: "needs_review" };
+  if (w.kind === "ambiguous") {
+    const c = await settleUncertain(cfg, key, text, { etag, value: cur });
+    if (c.kind === "landed") return { kind: "needs_review" };
+    return c.kind === "fenced" ? { kind: "pending", reason: "hold_fenced" } : { kind: "unknown" };
+  }
+  return w.kind === "not_sent" ? { kind: "pending", reason: "hold_not_sent" } : { kind: "unknown" };
 }
 
 // ------------------------------------------------------- P-C abandonment ---
@@ -921,6 +1223,8 @@ export function abandonUndispatched(admission: AdmissionHandle, ...extra: unknow
 export type ReaderResult =
   | { kind: "checked"; text: string; checkedAt: string; total: number }
   | { kind: "needs_review"; text: string }
+  | { kind: "saving"; text: string }
+  | { kind: "pending_verification"; text: string }
   | { kind: "not_verified"; reason: "evidence_mismatch" | "evidence_ambiguous" | "evidence_unavailable" | "record_changed" | "no_recorded_approval"; text: string; total: number | null }
   | { kind: "none" }
   | { kind: "refused"; reason: string };
@@ -959,7 +1263,13 @@ export async function readRepairApproval(client: AuthorityClient, transport: Tar
     if (est.kind !== "one") return nv("evidence_ambiguous");
     return nv("no_recorded_approval", est.value as number);
   }
-  if (a1.value.state === "ADMITTED" || a1.value.state === "HELD_RECOVERY") return { kind: "needs_review", text: READER_TEXT.needsReview };
+  /* Bones R3 ACCEPT wording: still owned -> Saving; handed off or recoverable NOTED -> Verification pending; expired
+     ADMITTED (no note id established) or HELD_RECOVERY -> Needs review. Never checked without a COMPLETED record AND
+     the full validation below. */
+  if (a1.value.state === "HELD_RECOVERY") return { kind: "needs_review", text: READER_TEXT.needsReview };
+  if (a1.value.state === "ADMITTED") return stillOwned(cfg, a1.value.op) ? { kind: "saving", text: READER_TEXT.saving } : { kind: "needs_review", text: READER_TEXT.needsReview };
+  if (a1.value.state === "NOTED") return stillOwned(cfg, a1.value.op) ? { kind: "saving", text: READER_TEXT.saving } : { kind: "pending_verification", text: READER_TEXT.pendingVerification };
+  if (a1.value.state === "VERIFY_PENDING") return { kind: "pending_verification", text: READER_TEXT.pendingVerification };
 
   const done = a1.value; // COMPLETED
   const op = done.op;

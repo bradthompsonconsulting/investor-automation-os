@@ -87,6 +87,8 @@ const boundaryLib = {...require('../netlify/functions/lib/ghl-write-boundary.ts'
 const contact = { id: 'fixture-contact', locationId: config.locationId, customFields: [], tags: [], phone: '+15555550101' };
 const opportunity = { id: 'fixture-opportunity', contactId: contact.id, locationId: config.locationId, customFields: [] };
 let notes = [], calls = [], writes = 0, omitReadback = false;
+let inv104Seed = [];   // INV-104: the deal's readiness decision, seen by the server's fresh notes read only (never counted)
+const INV104 = require('./lib/inv104-readiness-fixture.cjs');
 // B15-13: field ids the fixture accepts in a PUT but does not apply, so a readback can be mixed.
 const dropReadback = new Set();
 const task = { id: 'fixture-task', contactId: contact.id, completed: false };
@@ -97,8 +99,9 @@ global.fetch = async (url, init = {}) => {
   assert.equal(parsed.origin, 'https://services.leadconnectorhq.com', 'no external network');
   if (pathname === `/contacts/${contact.id}/notes`) {
     if (method === 'POST') { writes++; const note = { id: `note-${notes.length}`, body: JSON.parse(init.body).body }; notes.push(note); return reply({ note }); }
-    return reply({ notes });
+    return reply({ notes: [...inv104Seed, ...notes] });
   }
+  if (pathname === `/locations/${config.locationId}/customValues`) return reply(INV104.policyReply([]));   // INV-104: the policy read
   if (pathname === `/contacts/${contact.id}/tasks/${task.id}`) return reply({ task });
   if (pathname === `/contacts/${contact.id}/tasks/${task.id}/completed`) { writes++; task.completed = true; return reply({}); }
   const object = pathname === `/contacts/${contact.id}` ? contact : pathname === `/opportunities/${opportunity.id}` ? opportunity : null;
@@ -601,6 +604,9 @@ function event(operation, targetId, args, requestId = `request-${++sequence}`) {
       const reserved = await barrierPost({ action: 'begin', opportunityId: opportunity.id, purpose: outcome.kind, steps });
       assert.equal(reserved.statusCode, 200, reserved.body);
       requestId = `${base}-note`;
+      // INV-104: before its agreement is recorded the synthetic deal gets a CURRENT readiness override, decided on the
+      // evidence as it stands now (one second before the agreement), as an operator would.
+      if (outcome.kind === 'accept') inv104Seed = [{ id: 'inv104-override', body: INV104.liveDecisionNote({ config, opportunity, contact, notes: [...notes], at: new Date(Date.parse(outcome.at) - 1000).toISOString() }) }];
     }
     const res=await handler(event('note.create',contact.id,{body:note.body},requestId));assert.equal(res.statusCode,200,res.body);
     if (outcome) assert.equal(JSON.parse((await barrierPost({ action: 'reconcile', opportunityId: opportunity.id })).body).state, 'clear');

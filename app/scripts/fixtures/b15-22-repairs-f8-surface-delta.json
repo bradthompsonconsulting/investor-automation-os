@@ -1,0 +1,12 @@
+{
+  "_comment": "S8-F8: B15-05 F8 reconciliation of the repairs authority module's exported surface. ONE protected change (lib/blob-authority.ts: ownerUntilMs and priorDigest become module-private; comments only otherwise), chained AFTER S8-RV from the bytes S8-RV leaves expected; no addition; no write-count amendment. Every earlier amendment and the base manifest are unchanged.",
+  "candidate": "b15-05-f8-surface-72c9f3b on 72c9f3b",
+  "changes": {
+    "netlify/functions/lib/blob-authority.ts": {
+      "from": "555b686402dadfefc59679f3d39c05c860169dd3c17cee8c3d8fb8165bc437cb",
+      "to": "1864a22e2549b821a0f8dfa18ed7546bd2bd433cb79242bae541d1364ccf3f3b",
+      "reason": "F8 (Jeff, 4100c02 first run): 48a08bf added five exports that F8's exact list never named. The three R3 operations with production callers stay exported (recordNote, concludeOwner: repair-approval-save; reverifyPending: repair-approval-recheck); the two internal helpers (ownerUntilMs, priorDigest) lose 'export'. No behaviour change. r2 (Bones REVISE on ef7d230): priorDigest's comment cites the new R3-P parity test."
+    }
+  },
+  "additions": {}
+}

@@ -237,10 +237,16 @@ export function createOfferSaveCoordinator(write: OfferWrite) {
     },
     /** Only after the server's evidence-based "Check again" answered clear.
         Nothing is assumed recorded afterwards: the amount on screen is a
-        draft until its own save is verified. */
+        draft until its own save is verified.
+        B15-05 / INV-104 (Confirm Accept label): a deal that is NOT unresolved
+        is left exactly as it is. Confirm Accept, a recorded outcome and the
+        call-timestamp retry call this after the server's reconcile answers
+        clear; before this guard it also discarded the amount this tab had
+        just verified, so a recorded Current Offer read "Draft" until reload. */
     clearUnresolved(oppId: string): void {
       const d = deal(oppId);
       if (d.inFlight || d.queue.length || d.accepting) return;
+      if (!d.unresolved) return;
       d.unresolved = null;
       d.confirmed = null;
       d.failure = null;

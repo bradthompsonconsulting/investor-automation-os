@@ -22,6 +22,7 @@
  *
  * ⚠ NO NEW CARRIER, NO SHADOW COPY. GHL stays the sole system of record.
  */
+import { formatRepairApprovalNote } from "../repair-approval-ledger";
 
 /**
  * Operator approval, carrying WHAT was approved and WHEN.
@@ -108,7 +109,12 @@ export type PersistResult =
  */
 export interface RepairPersistGhlOpportunity {
   opportunities: {
-    setRepairEstimate: (opportunityId: string, value: number) => Promise<{ ok: boolean }>;
+    /** `sent`/`contactId`: the stored value and the deal's contact, from the setter's own readback. */
+    setRepairEstimate: (opportunityId: string, value: number) => Promise<{ ok: boolean; sent?: number; contactId?: string | null }>;
+  };
+  /** Repairs approval (Jess D1/D6, 2026-11-20): the deal-and-amount approval note, appended to the deal's contact. */
+  notes: {
+    create: (contactId: string, body: string) => Promise<unknown>;
   };
 }
 
@@ -136,7 +142,7 @@ export async function persistApprovedRepairTotalToOpportunity(
 
   const value = gate.value;
 
-  let result: { ok: boolean };
+  let result: { ok: boolean; sent?: number; contactId?: string | null };
   try {
     result = await client.opportunities.setRepairEstimate(opportunityId, value);
   } catch (e) {
@@ -157,5 +163,28 @@ export async function persistApprovedRepairTotalToOpportunity(
       error: "The repair total was sent but the opportunity readback did not confirm it.",
     };
   }
-  return { ok: true, value, confidence: "saved" };
+
+  /* Repairs approval (Jess D1/D6, Bones D6 ruling, 2026-11-20). ONLY after the total is confirmed on the deal: append
+     the deal-and-amount approval note (`iaos-repair-approval-v1`, Kind underwriting_approve) for exactly the stored
+     amount, $0 included, to the deal's own contact. The server note guard re-checks the deal and amount. If the note
+     cannot be recorded, the total IS saved but approval is NOT claimed: the result is not ok, says so, and Seller Call
+     reads the total as "not yet confirmed" (one Confirm there recovers it). */
+  const stored = typeof result.sent === "number" ? result.sent : value;
+  const contactId = typeof result.contactId === "string" && result.contactId !== "" ? result.contactId : null;
+  if (contactId === null) {
+    return {
+      ok: false, stage: "unverified", written: true,
+      error: "The repair total was saved, but its approval could not be recorded (the deal's contact was not read back). It is not yet approved.",
+    };
+  }
+  try {
+    const note = formatRepairApprovalNote({ opportunityId, amount: stored, kind: "underwriting_approve", at: new Date().toISOString(), operator: null });
+    await client.notes.create(contactId, note);
+  } catch (e) {
+    return {
+      ok: false, stage: "unverified", written: true,
+      error: `The repair total was saved, but its approval could not be recorded: ${(e as Error).message}. It is not yet approved.`,
+    };
+  }
+  return { ok: true, value: stored, confidence: "saved" };
 }

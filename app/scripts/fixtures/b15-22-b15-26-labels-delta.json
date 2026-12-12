@@ -1,0 +1,19 @@
+{
+  "_comment": "B15-22 S8 B15-26 end-buyer label amendment (Jess approval 2026-11-11, end-buyer cost label clarity). The original manifest and every earlier amendment, including the S8g probe-gate fixture, are unchanged. Two changes CHAINED from the bytes S8g expects (main 754a595's bytes for both files), no addition; S8-B26 pins this list.",
+  "candidate": "B15-26 end-buyer cost labels (Scotty; see its package), on 96fe8e9",
+  "chainedFrom": "b15-22-b15-29-gate-site-delta.json",
+  "review": "Pending Bones review of the B15-26 end-buyer label delta",
+  "changes": {
+    "src/lib/underwriting/next-best-question.ts": {
+      "from": "f4d6463762d6239a50e34265bbed759b492d4c3dcacd386da00c133c85c671de",
+      "to": "cfa2bd97fe18cb4bda3ec3a9cb093eb0876dd25200f0ccfa9be17f44b8cfa639",
+      "reason": "MISSING_INPUT_LABEL text only: sellingCostPct -> \"the end-buyer selling cost percentage\", closingCost -> \"the end-buyer closing cost estimate\". Keys, question logic and every other label unchanged."
+    },
+    "src/lib/underwriting/view-model.ts": {
+      "from": "e15ad74c672da749e5407136b648fce95bbd35bc965692403f19edcbad1c2a6b",
+      "to": "22e3365309123941b95991482d13f609cc12fe901e4c7bc61f0020e44342cc15",
+      "reason": "MISSING_LABELS text only: sellingCostPct -> \"End-Buyer Selling Cost Percentage\", closingCost -> \"End-Buyer Closing Cost Estimate\". Keys, the view model and every other label unchanged."
+    }
+  },
+  "additions": {}
+}

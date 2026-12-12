@@ -4,8 +4,8 @@
  * (lib/contact-drafts, scope "conversation"). Offline, rendered: the REAL Seller Call page (scripts/harness/b15-27b,
  * fixture twoContacts); every /.netlify/functions request is answered locally; every write is counted.
  *
- *   A1  choose the "inbound" opening and answer it, mark Address "Seller doesn't know", skip Ownership, add call notes:
- *       the Summary shows those answers; the page is left on Occupancy
+ *   A1  choose the "inbound" opening and answer it, mark "What the seller wants" "Seller doesn't know", skip Reason, add call notes:
+ *       the Summary shows those answers; the page is left on Property verification (2026-11-25 order)
  *   A2  reload: the same answers, marks, opening, call notes, current question and Summary; 0 writes
  *   A3  the tab closed and the call opened again: the document is unloaded (about:blank), this tab's sessionStorage is
  *       cleared, and a fresh document loads (the runner routes one page, so a second Playwright tab would have no
@@ -60,9 +60,9 @@ run({
       await T('sc-nav-opening').click();
       await T('sc-opening-inbound').click();
       await T('sc-field-opening-response').fill(OPEN_TEXT);
-      await T('sc-next').click();          // Address
-      await T('sc-dont-know').click();     // marks Address, moves to Ownership
-      await T('sc-skip').click();          // marks Ownership, moves to Occupancy
+      await T('sc-next').click();          // Version 3: "What the seller wants" (goal; plain Next, nothing saved)
+      await T('sc-dont-know').click();     // marks goal, moves to Reason for selling
+      await T('sc-skip').click();          // marks Reason, moves to Property verification (address; 2026-11-25 order)
       await T('sc-call-notes').fill(NOTES_TEXT);
       await settle(500);
     };
@@ -74,9 +74,9 @@ run({
     await ready(A);
     await typeA();
     const s1 = await snapshot();
-    check('A1 answers entered: on Occupancy, opening "inbound" with its text, Address "Seller doesn\'t know", Ownership skipped, call notes; the Summary shows the opening answer',
-      s1.current === 'occupancy' && s1.opening === 'sc-opening-inbound' && s1.openText === OPEN_TEXT && s1.notes === NOTES_TEXT
-      && s1.statuses.some((x) => /^sc-status-address=.*know/i.test(x)) && s1.statuses.some((x) => /^sc-status-ownership=Skipped/i.test(x)) && s1.summary.includes(OPEN_TEXT), s1);
+    check('A1 answers entered: on Property verification, opening "inbound" with its text, "What the seller wants" "Seller doesn\'t know", Reason skipped, call notes; the Summary shows the opening answer',
+      s1.current === 'address' && s1.opening === 'sc-opening-inbound' && s1.openText === OPEN_TEXT && s1.notes === NOTES_TEXT
+      && s1.statuses.some((x) => /^sc-status-goal=.*know/i.test(x)) && s1.statuses.some((x) => /^sc-status-reason=Skipped/i.test(x)) && s1.summary.includes(OPEN_TEXT), s1);
 
     // ── A2: reload ──
     await load(`/contacts/${A}/seller-call`);
@@ -124,7 +124,7 @@ run({
     // ── A7: saving disabled (as committed) ──
     await T('sc-nav-summary').click(); await settle(200);
     const saveBtn = { text: (await T('sc-save').textContent().catch(() => null))?.trim() ?? null, disabled: await T('sc-save').isDisabled().catch(() => null) };
-    await T('sc-nav-occupancy').click(); await settle(300);
+    await T('sc-nav-address').click(); await settle(300);
     await load(`/contacts/${A}/seller-call`);
     await ready(A);
     const s7 = await snapshot();

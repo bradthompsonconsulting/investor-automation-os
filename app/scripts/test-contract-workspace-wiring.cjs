@@ -73,7 +73,9 @@ const viewTsNoComments = viewTs.replace(/\/\*[\s\S]*?\*\//g, '');
 // ============================================================
 {
   check('SellerCallWorkspace declares the new CTA link', /data-testid="open-contract-workspace-link"/.test(sellerCallTsx), true);
-  check('the CTA links to the exact new route', /to=\{`\/contacts\/\$\{contactId\}\/contract`\}/.test(sellerCallTsx), true);
+  // Seller Workspace Part 4 (plan v3 G9): the CTA carries `?deal=` (contractWorkspaceHref), so the workspace opens THIS deal.
+  check('the CTA links to the exact route for THIS deal (contractWorkspaceHref(contactId, dealBarOppId), i.e. /contacts/:id/contract?deal=)',
+    /to=\{dealBarOppId !== null \? contractWorkspaceHref\(contactId, dealBarOppId\) : `\/contacts\/\$\{contactId\}\/contract`\}\s*data-testid="open-contract-workspace-link"/.test(sellerCallTsx), true);
   check('the existing Contract Ready checklist testid is still present, unremoved', /data-testid="contract-ready-checklist"/.test(sellerCallTsx), true);
   check('the existing per-item checklist testid template is still present, unremoved', /data-testid=\{`contract-ready-item-\$\{item\.key\}`\}/.test(sellerCallTsx), true);
   check('the existing per-item write handler is still present, unremoved', /async function handleToggleContractReadyItem/.test(sellerCallTsx), true);

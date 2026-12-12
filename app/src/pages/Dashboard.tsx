@@ -1,7 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isLifecycleBlur } from "../lib/lifecycle-blur";
 import { useReadRecovered } from "../components/access-status";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
+import { formatCallbackCT } from "../lib/seller-call-research-callback";
+import { dealCallbackRows, contactsToRead, contactFieldAfterCancel, type DealCallbackRow } from "../lib/deal-callbacks";
+import { formatCallbackCancelNote } from "../lib/callback-cancel-note";
+import { loadPending, savePending, pendingKey, pendingLanded, cancelProvenNotSent, type PendingCancel } from "../lib/callback-cancel-pending";
 import {
   AlertCircle, Clock, FileCheck, Mail as MailIcon, Inbox, CalendarClock,
   ChevronDown, Flame, Sun, Snowflake, CircleDashed, PhoneCall, StickyNote, ExternalLink, PartyPopper, Headphones,
@@ -337,6 +341,8 @@ function getBand(attempt: string | null): Band {
 // ── Main ─────────────────────────────────────────────────────────────────────
 
 export default function Dashboard() {
+  /* B15-30 / INV-140: a call just finished on Seller Call (navigation state; nothing is read or written for it). */
+  const finishedCall = (useLocation().state as { finishedCall?: { seller: string; property: string; href: string; result: { kind: "scheduled" | "already"; at: string } | { kind: "declined" } } } | null)?.finishedCall ?? null;
   const [contacts, setContacts]     = useState<ContactRow[] | null>(null);
   const [digest, setDigest]         = useState<MailerDigest | null>(null);
   const [pipeline, setPipeline]     = useState<PipelineData | null>(null);
@@ -556,17 +562,210 @@ export default function Dashboard() {
   // calendar date; Today = scheduled on today's CT date. Future-dated
   // callbacks aren't due yet, so they're excluded from both lists. Scheduling
   // (Phase 3) writes callback_datetime via the popover below.
+  /* B15-30 / INV-140 (Jess ruling; Captain build GO 2026-12-02): ONE callback per PROPERTY. Each IAOS deal's callback is
+     its latest Follow-Up (read back from that contact's notes: ONE read-only notes GET per contact with a callback set);
+     the contact's callback field is kept for compatibility (a contact-only callback is still listed, once) and a
+     cleared contact field hides that contact's callbacks (lib/deal-callbacks.ts). Due rules and do-not-call are the
+     existing ones. Until the notes are read, the contact field alone is listed (the previous behaviour). */
+  const [dealNotes, setDealNotes] = useState<Map<string, { body: string }[]> | null>(null);
+  const [dealNotesFailed, setDealNotesFailed] = useState<string[]>([]);
+  useEffect(() => {
+    if (!contacts) return;
+    let live = true;
+    const ids = contactsToRead(contacts.map((c) => ({ id: c.id, callbackIso: effectiveCallback(c) })), doNotCallIds);
+    void Promise.allSettled(ids.map((id) => ghl.notes.list(id))).then((res) => {
+      if (!live) return;
+      const m = new Map<string, { body: string }[]>();
+      const failed: string[] = [];
+      res.forEach((r, i) => { if (r.status === "fulfilled") m.set(ids[i], r.value.notes ?? []); else failed.push(ids[i]); });
+      setDealNotes(m);
+      setDealNotesFailed(failed);
+    });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contacts, doNotCallIds]);
   const callbacks = useMemo(() => {
-    const withCb = (contacts ?? [])
-      .map((c) => ({ contact: c, cb: effectiveCallback(c) }))
-      .filter((x): x is { contact: ContactRow; cb: string } => !!x.cb && !doNotCallIds.has(x.contact.id));
+    const byId = new Map((contacts ?? []).map((c) => [c.id, c] as const));
+    const rows = dealCallbackRows({
+      contacts: (contacts ?? []).map((c) => ({ id: c.id, callbackIso: effectiveCallback(c) })),
+      opportunities: (pipeline?.opportunities ?? []).map((o) => ({ id: o.id, contactId: o.contactId, name: o.opportunityName })),
+      notesByContact: dealNotes ?? new Map(),
+      doNotCall: doNotCallIds,
+    });
+    const withCb = rows.flatMap((row) => { const contact = byId.get(row.contactId); return contact ? [{ contact, cb: row.at, row }] : []; });
     const byTime = (a: typeof withCb[number], b: typeof withCb[number]) =>
       new Date(a.cb).getTime() - new Date(b.cb).getTime();
     const overdue = withCb.filter((x) => ctDateString(new Date(x.cb)) < today).sort(byTime);
     const dueToday = withCb.filter((x) => ctDateString(new Date(x.cb)) === today).sort(byTime);
-    return { overdue, dueToday };
+    return { overdue, dueToday, rows };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contacts, today, callbackOverride]);
+  }, [contacts, today, callbackOverride, dealNotes, pipeline, doNotCallIds]);
+
+  /* B15-30 / INV-140 (Captain GO 2026-12-02): cancel ONE property's callback from its row. Asking writes nothing; Keep
+     writes nothing. Confirm writes the durable cancellation note for that deal and callback (declared to the server's
+     ledger-note guard); only when the contact's single callback field still holds that very time is it moved to the
+     soonest other active property callback (or emptied) through the existing Dashboard Set Callback write. */
+  const [cancelAsk, setCancelAsk] = useState<string | null>(null);
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelError, setCancelError] = useState<{ key: string; text: string } | null>(null);
+  /* Bones REVISE on 68ec21e: a cancellation whose write was not CONFIRMED stays unresolved (kept in this browser with its
+     exact note) until the record settles it; nothing more is sent for that property's callback meanwhile. Notices about
+     cancellations -- unresolved, confirmed later, or a contact field that could not be updated -- live ABOVE the list,
+     so they stay visible after the property's row disappears. */
+  const pendingEnv = String((getRuntimeConfig() as { locationId?: unknown }).locationId ?? "iaos");
+  const [pending, setPendingState] = useState<PendingCancel[]>(() => loadPending(pendingEnv));
+  /* Written to the browser NOW (not at the next render), from what it holds now (another tab may have changed it). */
+  const setPending = (f: (l: PendingCancel[]) => PendingCancel[]): boolean => { const n = f(loadPending(pendingEnv)); const kept = savePending(pendingEnv, n); setPendingState(n); return kept; };
+  const [cancelNotices, setCancelNotices] = useState<{ id: string; tone: "warn" | "ok"; text: string }[]>([]);
+  const notice = (id: string, tone: "warn" | "ok", text: string) => setCancelNotices((l) => [...l.filter((n) => n.id !== id), { id, tone, text }]);
+  const [checking, setChecking] = useState<string | null>(null);
+  const fieldStillHolds = (p: PendingCancel) => { const c = contacts?.find((x) => x.id === p.contactId); const v = c ? effectiveCallback(c) : null; return !!v && Date.parse(v) === Date.parse(p.cancelledCallback); };
+  /* Read-only reconciliation: whenever this contact's notes are read, an unresolved cancellation found on the record is
+     settled as cancelled. One NOT found stays unresolved (an empty read proves nothing). */
+  useEffect(() => {
+    if (!dealNotes || pending.length === 0) return;
+    const landed = pending.filter((p) => dealNotes.has(p.contactId) && pendingLanded(p, dealNotes.get(p.contactId)!));
+    if (!landed.length) return;
+    setPending((l) => l.filter((p) => !landed.some((x) => pendingKey(x) === pendingKey(p))));
+    for (const p of landed) notice(`pending:${pendingKey(p)}`, "ok", `Confirmed: the earlier cancellation of the ${p.property} callback (${formatCallbackTime(p.cancelledCallback)}) is on the record.${fieldStillHolds(p) ? " The contact's callback field in GHL still holds that time; it was not changed." : ""}`);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dealNotes]);
+  async function checkPendingCancel(p: PendingCancel) {
+    const k = pendingKey(p);
+    setChecking(k);
+    try {
+      const notes = (await ghl.notes.list(p.contactId)).notes ?? [];
+      setDealNotes((m) => { const n = new Map(m ?? []); n.set(p.contactId, notes); return n; });
+      if (!pendingLanded(p, notes)) notice(`pending:${k}`, "warn", `Still unresolved: the cancellation of the ${p.property} callback (${formatCallbackTime(p.cancelledCallback)}) is not on the record yet. That does not show it was not saved, so nothing is sent again; check again later.`);
+    } catch (e) {
+      notice(`pending:${k}`, "warn", `Still unresolved: the record could not be read (${(e as Error).message}). Nothing was sent.`);
+    } finally { setChecking(null); }
+  }
+  async function handleCancelDealCallback(c: ContactRow, row: DealCallbackRow, key: string) {
+    if (!row.opportunityId) return;
+    const cancelledCallback = new Date(row.at).toISOString();
+    const entry: PendingCancel = { contactId: c.id, opportunityId: row.opportunityId, property: row.property ?? "this property", cancelledCallback,
+      body: formatCallbackCancelNote({ opportunityId: row.opportunityId, at: new Date().toISOString(), cancelledCallback }) };
+    const k = pendingKey(entry);
+    const held = loadPending(pendingEnv);
+    if (held.some((p) => pendingKey(p) === k)) { setPendingState(held); setCancelAsk(null); return; }   // unresolved (here or in another tab): never a second write
+    const live = captureAppWriteSession();
+    setCancelError(null);
+    if (!setPending((l) => [...l, entry])) {                 // kept BEFORE the request leaves, or it does not leave
+      setPendingState([]);
+      setCancelError({ key, text: "Not cancelled: this browser could not keep a record of the cancellation, so nothing was sent." });
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      await whileSessionLive(live, explicitCallbackClient.notes.create)(c.id, entry.body);
+    } catch (e) {
+      setCancelBusy(false);
+      setCancelAsk(null);
+      if (cancelProvenNotSent(e)) {
+        setPending((l) => l.filter((p) => pendingKey(p) !== k));
+        setCancelError({ key, text: `Not cancelled: ${(e as Error).message} Nothing was sent.` });
+      } else {
+        notice(`pending:${k}`, "warn", `Unresolved: the cancellation of the ${entry.property} callback (${formatCallbackTime(cancelledCallback)}) may have been saved (${(e as Error).message}). Nothing will be sent again for it until Check again finds it on the record.`);
+      }
+      return;
+    }
+    setPending((l) => l.filter((p) => pendingKey(p) !== k));
+    setDealNotes((m) => { const n = new Map(m ?? []); n.set(c.id, [...(n.get(c.id) ?? []), { body: entry.body }]); return n; });
+    const plan = contactFieldAfterCancel(callbacks.rows, c.id, effectiveCallback(c), row);
+    if (plan.change) {
+      try {
+        await whileSessionLive(live, explicitCallbackClient.contacts.setCallbackDatetime)(c.id, plan.value);
+        setCallbackOverride((p) => ({ ...p, [c.id]: plan.value }));
+      } catch (e) {
+        notice(`field:${k}`, "warn", `Cancelled for ${entry.property}, but the contact's callback field could not be ${cancelProvenNotSent(e) ? "updated" : "confirmed as updated"} (${(e as Error).message}). Check the contact's callback in GHL before changing it.`);
+      }
+    }
+    setCancelBusy(false);
+    setCancelAsk(null);
+  }
+
+  /* One callback row: a PROPERTY callback opens that deal and reschedules it in Seller Call's shared scheduler; a
+     contact-only callback keeps the existing Dashboard Set Callback popover. */
+  function renderCallbackRow({ contact: c, cb, row }: { contact: ContactRow; cb: string; row: DealCallbackRow }, when: "overdue" | "today") {
+    const key = `${c.id}|${row.opportunityId ?? "contact"}`;
+    const deal = row.opportunityId;
+    const dealHref = deal ? `/contacts/${c.id}/seller-call?deal=${encodeURIComponent(deal)}` : null;
+    const linkStyle = { display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "11px", fontWeight: 600, padding: "5px 9px", borderRadius: "7px",
+      border: "1px solid rgba(30,200,255,0.25)", background: "rgba(30,200,255,0.06)", color: "#1EC8FF", textDecoration: "none" } as const;
+    return (
+      <Card key={key} tone={when === "overdue" ? "warn" : undefined} style={{ display: "flex", alignItems: "center", gap: "12px", padding: "10px 16px", flexWrap: "wrap" }}>
+        <div data-testid={`callback-row-${c.id}-${deal ?? "contact"}`} data-when={when} style={{ display: "contents" }}>
+          <CalendarClock size={15} style={{ color: when === "overdue" ? "#F87171" : "#1EC8FF", flexShrink: 0 }} />
+          <span style={{ fontSize: "13px", fontWeight: 500, color: "#F1F5F9", minWidth: "150px" }}><ContactLink id={c.id}>{contactName(c)}</ContactLink></span>
+          <span data-testid={`callback-property-${c.id}-${deal ?? "contact"}`} style={{ fontSize: "12px", color: "#CBD5E1" }}>{row.property ?? "Contact callback"}</span>
+          <span style={{ fontSize: "12px", color: "#64748B" }}>{formatPhone(c.phone) || "—"}</span>
+          <span style={when === "overdue"
+            ? { fontSize: "11px", fontWeight: 600, padding: "3px 9px", borderRadius: "999px", background: "rgba(239,68,68,0.12)", border: "1px solid rgba(239,68,68,0.35)", color: "#F87171" }
+            : { fontSize: "11px", fontWeight: 600, padding: "3px 9px", borderRadius: "999px", background: "rgba(30,200,255,0.12)", border: "1px solid rgba(30,200,255,0.35)", color: "#1EC8FF" }}>
+            {when === "overdue" ? "Overdue" : "Today"} — {formatCallbackTime(cb)}
+          </span>
+          {row.reason ? <span data-testid={`callback-reason-${c.id}-${deal ?? "contact"}`} style={{ fontSize: "11px", color: "#94A3B8" }}>{row.reason}</span> : null}
+          {dealHref ? (
+            <div style={{ marginLeft: "auto", display: "flex", gap: "8px", alignItems: "center" }}>
+              <Link to={dealHref} data-testid={`callback-open-${c.id}-${deal}`} style={linkStyle}><Headphones size={12} /> Open deal</Link>
+              <Link to={`${dealHref}&schedule=1`} data-testid={`callback-reschedule-${c.id}-${deal}`} title="Reschedule this property's callback in Seller Call" style={linkStyle}>Reschedule</Link>
+              {(() => { const p = pending.find((x) => x.contactId === c.id && x.opportunityId === deal && Date.parse(x.cancelledCallback) === Date.parse(row.at)); return p ? (
+                <button type="button" data-testid={`callback-cancel-check-${c.id}-${deal}`} disabled={checking !== null} onClick={() => void checkPendingCancel(p)}
+                  title="The cancellation may have been saved; this only reads the record"
+                  style={{ fontSize: "11px", fontWeight: 600, padding: "5px 9px", borderRadius: "7px", border: "1px solid rgba(251,191,36,0.5)", background: "transparent", color: "#FCD34D", cursor: "pointer" }}>
+                  {checking === pendingKey(p) ? "Checking…" : "Cancellation unresolved — Check again"}
+                </button>
+              ) : null; })()}
+              {pending.some((x) => x.contactId === c.id && x.opportunityId === deal && Date.parse(x.cancelledCallback) === Date.parse(row.at)) ? null : cancelAsk === key ? (
+                <span data-testid={`callback-cancel-ask-${c.id}-${deal}`} style={{ display: "inline-flex", gap: "6px", alignItems: "center", fontSize: "11px", color: "#E2E8F0" }}>
+                  Cancel the {row.property} callback ({formatCallbackTime(cb)})?
+                  <button type="button" data-testid={`callback-cancel-confirm-${c.id}-${deal}`} disabled={cancelBusy} onClick={() => void handleCancelDealCallback(c, row, key)}
+                    style={{ fontSize: "11px", fontWeight: 700, padding: "5px 9px", borderRadius: "7px", border: "1px solid rgba(239,68,68,0.5)", background: "rgba(239,68,68,0.12)", color: "#FCA5A5", cursor: "pointer" }}>
+                    {cancelBusy ? "Cancelling…" : "Cancel callback"}
+                  </button>
+                  <button type="button" data-testid={`callback-cancel-keep-${c.id}-${deal}`} disabled={cancelBusy} onClick={() => setCancelAsk(null)}
+                    style={{ fontSize: "11px", fontWeight: 600, padding: "5px 9px", borderRadius: "7px", border: "1px solid rgba(148,163,184,0.3)", background: "transparent", color: "#94A3B8", cursor: "pointer" }}>
+                    Keep
+                  </button>
+                </span>
+              ) : (
+                <button type="button" data-testid={`callback-cancel-${c.id}-${deal}`} onClick={() => { setCancelError(null); setCancelAsk(key); }}
+                  title="Cancel this property's callback only; other properties keep theirs"
+                  style={{ fontSize: "11px", fontWeight: 600, padding: "5px 9px", borderRadius: "7px", border: "1px solid rgba(148,163,184,0.3)", background: "transparent", color: "#94A3B8", cursor: "pointer" }}>
+                  Cancel callback
+                </button>
+              )}
+              {cancelError && cancelError.key === key ? <span role="alert" data-testid={`callback-cancel-error-${c.id}-${deal}`} style={{ fontSize: "11px", color: "#FCD34D" }}>{cancelError.text}</span> : null}
+            </div>
+          ) : (
+            <>
+              <Link to={`/contacts/${c.id}/seller-call?resume=callback`} data-testid={`callback-resume-${c.id}`} title="Resume the seller call for this callback" style={{ ...linkStyle, marginLeft: "auto" }}>
+                <Headphones size={12} /> Resume call
+              </Link>
+              <div style={{ position: "relative" }}>
+                <button
+                  data-testid={`callback-popover-${c.id}`}
+                  onClick={(e) => { setCallbackAnchor(e.currentTarget); setCallbackPopoverId((v) => (v === key ? null : key)); setCallbackError(null); }}
+                  style={{ fontSize: "12px", fontWeight: 700, padding: "7px 12px", borderRadius: "7px", border: "1px solid rgba(30,200,255,0.35)", background: "rgba(30,200,255,0.12)", color: "#1EC8FF", cursor: "pointer" }}
+                >
+                  Reschedule
+                </button>
+                {callbackPopoverId === key && (
+                  <AnchoredPopover anchor={callbackAnchor}><CallbackPopover
+                    current={cb} saving={callbackSaving} error={callbackError}
+                    onSave={(iso) => handleSaveCallback(c.id, iso)}
+                    onClear={() => handleSaveCallback(c.id, null)}
+                    onClose={() => setCallbackPopoverId(null)}
+                  /></AnchoredPopover>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </Card>
+    );
+  }
 
   // Escalation out (§3 / §4 "Escalation out") — anyone with a live unanswered
   // inbound signal leaves the Lead Queue entirely; they already surface under
@@ -1128,7 +1327,48 @@ export default function Dashboard() {
         )}
 
         {/* 3.2 Callbacks — scheduling (writing callback_datetime) is Phase 3 */}
+        {finishedCall ? (
+          /* B15-30 / INV-140 (Captain 2026-12-02): the call just finished on Seller Call -- seller, property, what was
+             actually recorded, and the way back into that deal. Read-only; carried in navigation state. */
+          <Card style={{ marginBottom: "12px", border: "1px solid rgba(30,200,255,0.45)", padding: "12px 16px" }}>
+            <div data-testid="finished-call" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "12px" }}>
+              <span style={{ fontSize: "12px", fontWeight: 700, color: "#1EC8FF" }}>Call finished</span>
+              <span data-testid="finished-call-seller" style={{ fontSize: "13px", color: "#F1F5F9", fontWeight: 600 }}>{finishedCall.seller}</span>
+              <span data-testid="finished-call-property" style={{ fontSize: "12px", color: "#94A3B8" }}>{finishedCall.property}</span>
+              <span data-testid="finished-call-outcome" style={{ fontSize: "12px", color: "#E2E8F0" }}>{
+                finishedCall.result.kind === "declined" ? "Call notes saved. No callback: the seller declined."
+                : finishedCall.result.kind === "already" ? `Call notes saved. Callback already scheduled: ${formatCallbackCT(finishedCall.result.at)}.`
+                : `Call notes saved. Callback scheduled: ${formatCallbackCT(finishedCall.result.at)}.`}</span>
+              <Link to={finishedCall.href} data-testid="finished-call-open" style={{ marginLeft: "auto", fontSize: "11px", fontWeight: 600, padding: "5px 9px", borderRadius: "7px", border: "1px solid rgba(30,200,255,0.25)", background: "rgba(30,200,255,0.06)", color: "#1EC8FF", textDecoration: "none" }}>
+                Open deal
+              </Link>
+            </div>
+          </Card>
+        ) : null}
         <SectionHeading count={callbacks.overdue.length + callbacks.dueToday.length}>Callbacks</SectionHeading>
+        {/* Cancellation notices sit OUTSIDE the list: they stay visible when the property's row is gone (Bones REVISE on 68ec21e). */}
+        {pending.length || cancelNotices.length ? (
+          <div data-testid="callback-cancel-notices" style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+            {pending.map((p) => (
+              <div key={pendingKey(p)} role="alert" data-testid={`callback-cancel-pending-${p.contactId}-${p.opportunityId}`}
+                style={{ fontSize: "12px", color: "#FCD34D", background: "rgba(251,191,36,0.08)", border: "1px solid rgba(251,191,36,0.35)", borderRadius: "8px", padding: "6px 10px", display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
+                <span>{(cancelNotices.find((n) => n.id === `pending:${pendingKey(p)}`)?.text) ?? `Unresolved: the cancellation of the ${p.property} callback (${formatCallbackTime(p.cancelledCallback)}) may have been saved. Nothing is sent again until Check again finds it on the record.`}</span>
+                <button type="button" data-testid={`callback-cancel-pending-check-${p.contactId}-${p.opportunityId}`} disabled={checking !== null} onClick={() => void checkPendingCancel(p)}
+                  style={{ fontSize: "11px", fontWeight: 600, padding: "4px 8px", borderRadius: "6px", border: "1px solid rgba(251,191,36,0.5)", background: "transparent", color: "#FCD34D", cursor: "pointer" }}>
+                  {checking === pendingKey(p) ? "Checking…" : "Check again"}
+                </button>
+              </div>
+            ))}
+            {cancelNotices.filter((n) => !pending.some((p) => n.id === `pending:${pendingKey(p)}`)).map((n) => (
+              <div key={n.id} role={n.tone === "warn" ? "alert" : "status"} data-testid={`callback-cancel-notice-${n.id.split(":")[0]}`}
+                style={{ fontSize: "12px", color: n.tone === "warn" ? "#FCD34D" : "#6EE7B7", background: n.tone === "warn" ? "rgba(251,191,36,0.08)" : "rgba(16,185,129,0.08)", borderRadius: "8px", padding: "6px 10px", display: "flex", gap: "10px", alignItems: "center" }}>
+                <span>{n.text}</span>
+                <button type="button" onClick={() => setCancelNotices((l) => l.filter((x) => x.id !== n.id))} style={{ fontSize: "11px", background: "transparent", border: "none", color: "#94A3B8", cursor: "pointer" }}>Dismiss</button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
         {callbacks.overdue.length === 0 && callbacks.dueToday.length === 0 ? (
           <Card tone="muted" style={{ marginBottom: "10px", display: "flex", gap: "10px", alignItems: "flex-start" }}>
             <CalendarClock size={16} style={{ color: "#475569", marginTop: "1px", flexShrink: 0 }} />
@@ -1136,70 +1376,13 @@ export default function Dashboard() {
           </Card>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginBottom: "10px" }}>
-            {callbacks.overdue.map(({ contact: c, cb }) => (
-              <Card key={c.id} tone="warn" style={{ display: "flex", alignItems: "center", gap: "12px", padding: "10px 16px" }}>
-                <CalendarClock size={15} style={{ color: "#F87171", flexShrink: 0 }} />
-                <span style={{ fontSize: "13px", fontWeight: 500, color: "#F1F5F9", minWidth: "150px" }}><ContactLink id={c.id}>{contactName(c)}</ContactLink></span>
-                <span style={{ fontSize: "12px", color: "#64748B" }}>{formatPhone(c.phone) || "—"}</span>
-                <span style={{
-                  fontSize: "11px", fontWeight: 600, padding: "3px 9px", borderRadius: "999px",
-                  background: "rgba(239,68,68,0.12)", border: "1px solid rgba(239,68,68,0.35)", color: "#F87171",
-                }}>
-                  Overdue — {formatCallbackTime(cb)}
-                </span>
-                <div style={{ position: "relative", marginLeft: "auto" }}>
-                  <button
-                    onClick={(e) => { setCallbackAnchor(e.currentTarget); setCallbackPopoverId((v) => (v === c.id ? null : c.id)); setCallbackError(null); }}
-                    style={{
-                      fontSize: "12px", fontWeight: 700, padding: "7px 12px", borderRadius: "7px",
-                      border: "1px solid rgba(30,200,255,0.35)", background: "rgba(30,200,255,0.12)", color: "#1EC8FF", cursor: "pointer",
-                    }}
-                  >
-                    Reschedule
-                  </button>
-                  {callbackPopoverId === c.id && (
-                    <AnchoredPopover anchor={callbackAnchor}><CallbackPopover
-                      current={cb} saving={callbackSaving} error={callbackError}
-                      onSave={(iso) => handleSaveCallback(c.id, iso)}
-                      onClear={() => handleSaveCallback(c.id, null)}
-                      onClose={() => setCallbackPopoverId(null)}
-                    /></AnchoredPopover>
-                  )}
-                </div>
-              </Card>
-            ))}
-            {callbacks.dueToday.map(({ contact: c, cb }) => (
-              <Card key={c.id} style={{ display: "flex", alignItems: "center", gap: "12px", padding: "10px 16px" }}>
-                <CalendarClock size={15} style={{ color: "#1EC8FF", flexShrink: 0 }} />
-                <span style={{ fontSize: "13px", fontWeight: 500, color: "#F1F5F9", minWidth: "150px" }}><ContactLink id={c.id}>{contactName(c)}</ContactLink></span>
-                <span style={{ fontSize: "12px", color: "#64748B" }}>{formatPhone(c.phone) || "—"}</span>
-                <span style={{
-                  fontSize: "11px", fontWeight: 600, padding: "3px 9px", borderRadius: "999px",
-                  background: "rgba(30,200,255,0.12)", border: "1px solid rgba(30,200,255,0.35)", color: "#1EC8FF",
-                }}>
-                  Today — {formatCallbackTime(cb)}
-                </span>
-                <div style={{ position: "relative", marginLeft: "auto" }}>
-                  <button
-                    onClick={(e) => { setCallbackAnchor(e.currentTarget); setCallbackPopoverId((v) => (v === c.id ? null : c.id)); setCallbackError(null); }}
-                    style={{
-                      fontSize: "12px", fontWeight: 700, padding: "7px 12px", borderRadius: "7px",
-                      border: "1px solid rgba(30,200,255,0.35)", background: "rgba(30,200,255,0.12)", color: "#1EC8FF", cursor: "pointer",
-                    }}
-                  >
-                    Reschedule
-                  </button>
-                  {callbackPopoverId === c.id && (
-                    <AnchoredPopover anchor={callbackAnchor}><CallbackPopover
-                      current={cb} saving={callbackSaving} error={callbackError}
-                      onSave={(iso) => handleSaveCallback(c.id, iso)}
-                      onClear={() => handleSaveCallback(c.id, null)}
-                      onClose={() => setCallbackPopoverId(null)}
-                    /></AnchoredPopover>
-                  )}
-                </div>
-              </Card>
-            ))}
+            {dealNotesFailed.length ? (
+              <div data-testid="callback-notes-unread" style={{ fontSize: "11px", color: "#FBBF24" }}>
+                Could not read property callbacks for {dealNotesFailed.length} contact{dealNotesFailed.length === 1 ? "" : "s"}; their contact callback is shown instead.
+              </div>
+            ) : null}
+            {callbacks.overdue.map((item) => renderCallbackRow(item, "overdue"))}
+            {callbacks.dueToday.map((item) => renderCallbackRow(item, "today"))}
           </div>
         )}
 

@@ -38,7 +38,7 @@ const TMP = path.join(APP, '.tmp-b15-22-authoritative-test');
 const esbuild = require(path.join(APP, 'node_modules', '.pnpm', 'esbuild@0.25.12', 'node_modules', 'esbuild'));
 
 /** Literal check() call-site count in this file. */
-const FLOOR = 110;  // Board 15 item 12 Mailers: + S8-B12; item 29 logout confirmation: + S8-LO; Board #15 integration r2: + S8a (the reviewed combined-integration delta); Release 15-B: + S8b (Release 15-A delta); Integration 15-C: + S8c (F5 R2 delta); B15-29 integration: + S8d (One Login delta); B15-29 P-1 timing: + S8f (S8e was within 101); probe gate site id: + S8g; B15-29 probe verification (A1a): + S8-PV; B15-29 G1 race-409 probe: + S8-RC; B15-29 activation: + S8h; B15-29 session-check concurrency: + S8-CC; B15-29 D19 reader errors: + S8-RD
+const FLOOR = 118;  // B15-30 callback cancellation: + S8-B30 (chained after S8-F8); Seller Workspace Part 2: + S3 Underwriting renders the estimator without the report-only prop; B15-26 end-buyer labels: + S8-B26 (chained after S8-B12); B15-05 F8 exported surface: + S8-F8 (chained after S8-RV); Pending verification: + S8-RV (chained after S8-RP); Not-asked repairs approval: + S8-RP (chained after S8-RA); Repairs approval: + S8-RA (chained after S8-INV104); B15-05 INV-104 forward port: + S8-INV104; Board 15 item 12 Mailers: + S8-B12; item 29 logout confirmation: + S8-LO; Board #15 integration r2: + S8a (the reviewed combined-integration delta); Release 15-B: + S8b (Release 15-A delta); Integration 15-C: + S8c (F5 R2 delta); B15-29 integration: + S8d (One Login delta); B15-29 P-1 timing: + S8f (S8e was within 101); probe gate site id: + S8g; B15-29 probe verification (A1a): + S8-PV; B15-29 G1 race-409 probe: + S8-RC; B15-29 activation: + S8h; B15-29 session-check concurrency: + S8-CC; B15-29 D19 reader errors: + S8-RD
 /** S8h: the committed activation config steps, in order. H5 alone; the H7-only C3 commit pins ['H5', 'C3']. */
 const B29A_EXPECTED_STEPS = ['H5'];
 let checks = 0; let failures = 0;
@@ -282,7 +282,18 @@ check('S3 the two snapshot lines: the capture before the request (same screen va
     && onApproveNow.indexOf(snapLines[1]) < onApproveNow.indexOf('setApprove({ status: "succeeded" });')
     && !/ghl\.|persist|save[A-Z]/.test(snapLines.join('\n')), true);
 check('S3 ApproveControl byte-identical to base (SHA-256 pin)', sha(fnText(uw, 'function ApproveControl(') || ''), PINS.functions.ApproveControl);
-check('S3 RepairEstimator byte-identical to base (SHA-256 pin)', sha(fnText(uw, 'function RepairEstimator(') || ''), PINS.functions.RepairEstimator);
+/* Seller Workspace Part 2 (Captain GO 2026-11-26): the estimator gains exactly ONE report-only optional prop (`onEstimate`)
+   and its one reporting effect, so Seller Call can show the private reserve; Underwriting does not pass it. With exactly
+   those three additions removed, the function must still be byte-identical to the base pin -- any other change fails. */
+const PART2_ADDITIONS = [
+  ['function RepairEstimator({ opportunityId, onPersisted, onEstimate }: {', 'function RepairEstimator({ opportunityId, onPersisted }: {'],
+  ['\n  /* Seller Workspace Part 2: REPORT ONLY -- the total and unresolved count as computed below, for Seller Call\'s private\n     reserve. It changes nothing here (no math, no approval, no write). Underwriting does not pass it. */\n  onEstimate?: (e: { total: number; unresolved: number }) => void;', ''],
+  ['\n  useEffect(() => {\n    if (computed.ok) onEstimate?.({ total: computed.result.total, unresolved: computed.result.estimate.unpricedRisks.length });\n  }, [computed, onEstimate]);', ''],
+];
+const estimatorNow = fnText(uw, 'function RepairEstimator(') || '';
+const estimatorBase = PART2_ADDITIONS.reduce((t, [a, b]) => (t.split(a).length === 2 ? t.replace(a, b) : '<<addition missing or repeated>>'), estimatorNow);
+check('S3 RepairEstimator byte-identical to base apart from the Part 2 report-only prop (SHA-256 pin)', sha(estimatorBase), PINS.functions.RepairEstimator);
+check('S3 Underwriting still renders the estimator WITHOUT the report-only prop', /<RepairEstimator\n\s+key=\{opportunityId\}\n\s+opportunityId=\{opportunityId\}\n\s+onPersisted=\{\(\) => setReloadTick\(\(t\) => t \+ 1\)\}\n\s+\/>/.test(uw), true);
 {
   const arvNow = read('src/components/ArvCompsWorkspace.tsx');
   const span = (s) => s.slice(s.indexOf('  async function persist('), s.indexOf('  const reconciliation = run?.reconciliation;'));
@@ -562,6 +573,125 @@ check('S7 the label is backed by the resolver: Opportunity ARV first, Contact on
   check('S8-B12 the item 12 Mailers delta is exactly its two chained changes (lib/mailer-shared.ts, mailer-digest.ts) and no addition',
     [Object.keys(B12M.changes || {}).sort(), b12mProblems],
     [['netlify/functions/lib/mailer-shared.ts', 'netlify/functions/mailer-digest.ts'], []]);
+  /* B15-26 end-buyer cost labels (Jess approval 2026-11-11): TWO label-text changes chained from the bytes S8g expects
+     (src/lib/underwriting/next-best-question.ts, view-model.ts), no addition. Listed, with reasons, in
+     b15-22-b15-26-labels-delta.json. S8g and every earlier amendment are unchanged. */
+  const B26L = JSON.parse(fs.readFileSync(path.join(APP, 'scripts', 'fixtures', 'b15-22-b15-26-labels-delta.json'), 'utf8'));
+  const b26lProblems = [];
+  for (const [rel, c] of Object.entries(B26L.changes || {})) {
+    if (!(rel in expected)) b26lProblems.push(`not an expected protected file: ${rel}`);
+    else if (!c || c.from !== expected[rel] || typeof c.to !== 'string' || c.to === c.from) b26lProblems.push(`not a reviewed change from the expected bytes: ${rel}`);
+    else expected[rel] = c.to;
+  }
+  if (Object.keys(B26L.additions || {}).length) b26lProblems.push('additions are not part of this delta');
+  check('S8-B26 the B15-26 end-buyer label delta is exactly its two chained label-text changes and no addition',
+    [Object.keys(B26L.changes || {}).sort(), b26lProblems],
+    [['src/lib/underwriting/next-best-question.ts', 'src/lib/underwriting/view-model.ts'], []]);
+  /* S8-INV104 (B15-05 / INV-104 forward port onto main d54b93f; Bones ACCEPT d1c5bca + 212f010): the SAME three
+     protected-file changes INV-104 was accepted for -- the ledger guard derives Offer Readiness from fresh records, the
+     boundary gains one policy READ, ghl-write returns that refusal as a definite not_sent -- RE-CHAINED from the bytes
+     every earlier amendment (incl. S8-LO and S8-B12) now leaves expected, to the merged bytes. Listed, with reasons, in
+     b15-22-inv104-delta.json. Every earlier amendment is unchanged. */
+  const INV104D = JSON.parse(fs.readFileSync(path.join(APP, 'scripts', 'fixtures', 'b15-22-inv104-delta.json'), 'utf8'));
+  const inv104Problems = [];
+  for (const [rel, c] of Object.entries(INV104D.changes || {})) {
+    if (!(rel in expected)) inv104Problems.push(`not an expected protected file: ${rel}`);
+    else if (!c || c.from !== expected[rel] || typeof c.to !== 'string' || !/^[0-9a-f]{64}$/.test(c.to) || c.to === c.from) inv104Problems.push(`not a reviewed change from the expected bytes: ${rel}`);
+    else expected[rel] = c.to;
+  }
+  if (Object.keys(INV104D.additions || {}).length) inv104Problems.push('additions are not part of this delta');
+  check('S8-INV104 the INV-104 delta is exactly its three chained changes (ghl-write.ts, lib/ghl-write-boundary.ts, lib/write-note-guard.ts) and no addition',
+    [Object.keys(INV104D.changes || {}).sort(), inv104Problems],
+    [['netlify/functions/ghl-write.ts', 'netlify/functions/lib/ghl-write-boundary.ts', 'netlify/functions/lib/write-note-guard.ts'], []]);
+  /* S8-RA -- repairs approval on the selected deal (Jess D1-D4, Captain GO 2026-11-20; Bones D6 ruling: test-and-pin,
+     exact-candidate review). FOUR changes -- lib/repair-estimation/persist.ts (the approval note after a confirmed
+     save), src/lib/ghl.ts (the setter returns its readback's contactId), lib/write-note-guard.ts (the deal-and-amount
+     server check) and lib/production-write-scope.ts (the note refused in Production) -- chained from the bytes every earlier amendment leaves expected; no addition. Listed, with reasons,
+     in b15-22-repairs-approval-delta.json, which also carries N3's one reviewed write-count amendment. Every earlier
+     amendment and the base manifest are unchanged. */
+  const BRA = JSON.parse(fs.readFileSync(path.join(APP, 'scripts', 'fixtures', 'b15-22-repairs-approval-delta.json'), 'utf8'));
+  const braProblems = [];
+  for (const [rel, c] of Object.entries(BRA.changes || {})) {
+    if (!(rel in expected)) braProblems.push(`not an expected protected file: ${rel}`);
+    else if (!c || c.from !== expected[rel] || typeof c.to !== 'string' || !/^[0-9a-f]{64}$/.test(c.to) || c.to === c.from) braProblems.push(`not a reviewed change from the expected bytes: ${rel}`);
+    else expected[rel] = c.to;
+  }
+  if (Object.keys(BRA.additions || {}).length) braProblems.push('additions are not part of this delta');
+  check('S8-RA the repairs approval delta is exactly its four chained changes (persist.ts, ghl.ts, write-note-guard.ts, production-write-scope.ts) and no addition',
+    [Object.keys(BRA.changes || {}).sort(), braProblems],
+    [['netlify/functions/lib/production-write-scope.ts', 'netlify/functions/lib/write-note-guard.ts', 'src/lib/ghl.ts', 'src/lib/repair-estimation/persist.ts'], []]);
+  /* S8-RP -- repairs approval with untouched "Not asked" rows (Brad's acceptance case, Captain 2026-11-21). FOUR changes --
+     operator-model.ts (the approvalReadiness rule), lib/repair-approval-integration.ts (the server admits an approvable
+     estimate and reports whether every row was answered), lib/repair-evidence.ts (Complete: true|false) and
+     repair-approval-save.ts (the payload carries that flag) -- chained AFTER S8-RA from the bytes every earlier amendment
+     leaves expected; no addition. Listed, with reasons, in b15-22-repairs-partial-approval-delta.json. Every earlier
+     amendment and the base manifest are unchanged. */
+  const BRP = JSON.parse(fs.readFileSync(path.join(APP, 'scripts', 'fixtures', 'b15-22-repairs-partial-approval-delta.json'), 'utf8'));
+  const brpProblems = [];
+  for (const [rel, c] of Object.entries(BRP.changes || {})) {
+    if (!(rel in expected)) brpProblems.push(`not an expected protected file: ${rel}`);
+    else if (!c || c.from !== expected[rel] || typeof c.to !== 'string' || !/^[0-9a-f]{64}$/.test(c.to) || c.to === c.from) brpProblems.push(`not a reviewed change from the expected bytes: ${rel}`);
+    else expected[rel] = c.to;
+  }
+  if (Object.keys(BRP.additions || {}).length) brpProblems.push('additions are not part of this delta');
+  if (BRP.writeCountAmendments) brpProblems.push('write-count amendments are not part of this delta');
+  check('S8-RP the Not-asked approval delta is exactly its four chained changes (operator-model.ts, repair-approval-integration.ts, repair-evidence.ts, repair-approval-save.ts) and no addition',
+    [Object.keys(BRP.changes || {}).sort(), brpProblems],
+    [['netlify/functions/lib/repair-approval-integration.ts', 'netlify/functions/lib/repair-evidence.ts', 'netlify/functions/repair-approval-save.ts', 'src/lib/repair-estimation/operator-model.ts'], []]);
+  /* S8-RV -- repairs approval pending verification and Check again (Bones R3 ACCEPT, 2026-11-22). EIGHT changes (the
+     authority module's NOTED / VERIFY_PENDING states and recovery operations, the save flow, the status reader's window,
+     the server readiness authority and its boundary / guard wiring, the ownership-window config, the browser client) and
+     ONE addition (repair-approval-recheck.ts), chained AFTER S8-RP; no write-count amendment. Listed, with reasons, in
+     b15-22-repairs-verification-delta.json. Every earlier amendment and the base manifest are unchanged. */
+  const BRV = JSON.parse(fs.readFileSync(path.join(APP, 'scripts', 'fixtures', 'b15-22-repairs-verification-delta.json'), 'utf8'));
+  const brvProblems = [];
+  for (const [rel, c] of Object.entries(BRV.changes || {})) {
+    if (!(rel in expected)) brvProblems.push(`not an expected protected file: ${rel}`);
+    else if (!c || c.from !== expected[rel] || typeof c.to !== 'string' || !/^[0-9a-f]{64}$/.test(c.to) || c.to === c.from) brvProblems.push(`not a reviewed change from the expected bytes: ${rel}`);
+    else expected[rel] = c.to;
+  }
+  for (const [rel, a] of Object.entries(BRV.additions || {})) {
+    if (rel in expected) brvProblems.push(`addition already expected: ${rel}`);
+    else if (!a || typeof a.to !== 'string' || !/^[0-9a-f]{64}$/.test(a.to)) brvProblems.push(`not a reviewed addition: ${rel}`);
+    else expected[rel] = a.to;
+  }
+  if (BRV.writeCountAmendments) brvProblems.push('write-count amendments are not part of this delta');
+  check('S8-RV the pending-verification delta is exactly its eight chained changes and one addition (repair-approval-recheck.ts)',
+    [Object.keys(BRV.changes || {}).sort(), Object.keys(BRV.additions || {}).sort(), brvProblems],
+    [['netlify/functions/lib/blob-authority.ts', 'netlify/functions/lib/ghl-write-boundary.ts', 'netlify/functions/lib/repair-approval-integration.ts', 'netlify/functions/lib/write-note-guard.ts',
+      'netlify/functions/repair-approval-save.ts', 'netlify/functions/repair-approval-status.ts', 'shared/repair-approval-config.ts', 'src/lib/repair-approval-client.ts'], ['netlify/functions/repair-approval-recheck.ts'], []]);
+  /* S8-F8 -- B15-05 F8 reconciliation of the authority module's exported surface (Jeff's 4100c02 first-run finding). ONE
+     change to lib/blob-authority.ts (ownerUntilMs and priorDigest become module-private), chained AFTER S8-RV from the
+     bytes S8-RV leaves expected; no addition; no write-count amendment. Listed, with its reason, in
+     b15-22-repairs-f8-surface-delta.json. S8-RV and every earlier amendment are unchanged. */
+  const BF8 = JSON.parse(fs.readFileSync(path.join(APP, 'scripts', 'fixtures', 'b15-22-repairs-f8-surface-delta.json'), 'utf8'));
+  const bf8Problems = [];
+  for (const [rel, c] of Object.entries(BF8.changes || {})) {
+    if (!(rel in expected)) bf8Problems.push(`not an expected protected file: ${rel}`);
+    else if (!c || c.from !== expected[rel] || typeof c.to !== 'string' || !/^[0-9a-f]{64}$/.test(c.to) || c.to === c.from) bf8Problems.push(`not a reviewed change from the expected bytes: ${rel}`);
+    else expected[rel] = c.to;
+  }
+  if (Object.keys(BF8.additions || {}).length) bf8Problems.push('additions are not part of this delta');
+  if (BF8.writeCountAmendments) bf8Problems.push('write-count amendments are not part of this delta');
+  check('S8-F8 the F8 exported-surface delta is exactly its one chained change (lib/blob-authority.ts) and no addition',
+    [Object.keys(BF8.changes || {}).sort(), bf8Problems],
+    [['netlify/functions/lib/blob-authority.ts'], []]);
+  /* S8-B30 -- B15-30 / INV-140 property-specific callback cancellation (Captain GO 2026-12-02). TWO changes -- the ledger
+     guard declares the new cancellation note, and Production scope classifies it REFUSED -- chained AFTER S8-F8 from the
+     bytes S8-F8 leaves expected; no addition; no write-count amendment. Listed, with reasons, in
+     b15-22-b15-30-callback-cancel-delta.json. S8-F8 and every earlier amendment are unchanged. */
+  const B30 = JSON.parse(fs.readFileSync(path.join(APP, 'scripts', 'fixtures', 'b15-22-b15-30-callback-cancel-delta.json'), 'utf8'));
+  const b30Problems = [];
+  for (const [rel, c] of Object.entries(B30.changes || {})) {
+    if (!(rel in expected)) b30Problems.push(`not an expected protected file: ${rel}`);
+    else if (!c || c.from !== expected[rel] || typeof c.to !== 'string' || !/^[0-9a-f]{64}$/.test(c.to) || c.to === c.from) b30Problems.push(`not a reviewed change from the expected bytes: ${rel}`);
+    else expected[rel] = c.to;
+  }
+  if (Object.keys(B30.additions || {}).length) b30Problems.push('additions are not part of this delta');
+  if (B30.writeCountAmendments) b30Problems.push('write-count amendments are not part of this delta');
+  check('S8-B30 the B15-30 callback-cancellation delta is exactly its two chained changes (write-note-guard.ts, production-write-scope.ts) and no addition',
+    [Object.keys(B30.changes || {}).sort(), b30Problems],
+    [['netlify/functions/lib/production-write-scope.ts', 'netlify/functions/lib/write-note-guard.ts'], []]);
   const drift = [];
   for (const rel of seen) { if (!(rel in expected)) drift.push(`added ${rel}`); else if (hashOf(rel) !== expected[rel]) drift.push(`changed ${rel}`); }
   for (const rel of Object.keys(expected)) if (!seen.includes(rel)) drift.push(`removed ${rel}`);
@@ -583,7 +713,20 @@ check('N3 nothing added on any changed page calls create/save/persist/set', (() 
   const WRITE = /ghl\.[a-zA-Z]+\.(create|set[A-Z]\w*|save\w*|put\w*|update\w*)|persist[A-Z]\w*\(|saveRepairApproval\(|saveUnderwritingFields\(/g;
   /* The B15-22 source files, with their write-call counts at base pinned. */
   const grew = [];
-  for (const [rel, before] of Object.entries(PINS.writeCounts)) {
+  /* S8-RA's ONE reviewed write-count amendment (Bones REVISE 2026-11-20: N3 permits ONLY the intended change): Seller
+     Call 26 -> 27, the repairs approval Confirm note. The fixture must carry exactly that amendment and nothing else; any
+     other file, any other count, or an extra entry is reported as an unreviewed amendment and fails N3. Every other pinned
+     count is unchanged. */
+  const counts = { ...PINS.writeCounts };
+  const amend = JSON.parse(fs.readFileSync(path.join(APP, 'scripts', 'fixtures', 'b15-22-repairs-approval-delta.json'), 'utf8')).writeCountAmendments || {};
+  const ALLOWED_AMENDMENT = { 'src/pages/SellerCallWorkspace.tsx': { from: 26, to: 27 } };
+  for (const [rel, a] of Object.entries(amend)) {
+    const want = ALLOWED_AMENDMENT[rel];
+    if (!want || !a || a.from !== want.from || a.to !== want.to || counts[rel] !== want.from) grew.push(`unreviewed amendment ${rel}`);
+    else counts[rel] = a.to;
+  }
+  for (const rel of Object.keys(ALLOWED_AMENDMENT)) if (!(rel in amend)) grew.push(`missing reviewed amendment ${rel}`);
+  for (const [rel, before] of Object.entries(counts)) {
     const now = fs.existsSync(path.join(APP, rel)) ? read(rel) : '';
     if ((now.match(WRITE) || []).length > before) grew.push(rel);
   }

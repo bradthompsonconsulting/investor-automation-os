@@ -317,7 +317,7 @@ function readinessAndEconomics(over) {
   checkTrue('non-Gate-1 case: question does NOT falsely claim ARV is missing', nbqNonGate1.question.indexOf('ARV') === -1);
   checkTrue('non-Gate-1 case: question does NOT falsely claim repairs are missing', nbqNonGate1.question.toLowerCase().indexOf('repair') === -1);
   checkTrue('non-Gate-1 case: question does NOT use the old blanket Gate-1 phrasing', nbqNonGate1.question.indexOf('Get ARV and repairs on file') === -1);
-  check('non-Gate-1 case: question truthfully names the actual missing input', nbqNonGate1.question, 'Underwriting is still missing the selling cost percentage — is that information available?');
+  check('non-Gate-1 case: question truthfully names the actual missing input', nbqNonGate1.question, 'Underwriting is still missing the end-buyer selling cost percentage — is that information available?');
   checkTrue('non-Gate-1 case: whyItMatters does not hardcode the Gate 1 diagnosis alone', nbqNonGate1.whyItMatters.indexOf('not only ARV and repairs') !== -1);
 }
 

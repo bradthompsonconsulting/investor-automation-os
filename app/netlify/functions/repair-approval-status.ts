@@ -20,7 +20,7 @@
  * A refusal is answered with the shared supplemental-read 503 (`supplementalReadRefusal`).
  */
 import { getConfig } from "../../shared/ghl-config";
-import { REPAIR_APPROVAL_DISABLED, repairApprovalActiveFor } from "../../shared/repair-approval-config";
+import { REPAIR_APPROVAL_DISABLED, repairApprovalActiveFor, repairOwnerWindowMs } from "../../shared/repair-approval-config";
 import { readAuthRefusal } from "./lib/app-read-auth";
 import { sessionReadRefusal } from "./lib/session-revocation";
 import { createAuthorityClient, createProductionTargetTransport, readRepairApproval } from "./lib/blob-authority";
@@ -49,7 +49,7 @@ export const handler = async (event: any) => {
     const readFetch = (async (input: any, init?: any) => {
       try { return await metered(input, init); } catch (e) { if (e instanceof SupplementalReadRefused) refused = refused ?? e; throw e; }
     }) as typeof fetch;
-    const client = createAuthorityClient({ siteID: setup.siteID, token: setup.token });
+    const client = createAuthorityClient({ siteID: setup.siteID, token: setup.token, ownerWindowMs: repairOwnerWindowMs() });
     const transport = createProductionTargetTransport({ fieldIds: { repairEstimate: config.opportunityFacts.repairs, repairApprovalId: setup.approvalFieldId }, readFetch });
     const r = await readRepairApproval(client, transport, approvalScope(setup.env, config.locationId, q.opportunityId), q.opportunityId);
     if (refused) return supplementalReadRefusal(refused);

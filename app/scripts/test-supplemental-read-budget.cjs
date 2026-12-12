@@ -582,7 +582,9 @@ test('coverage: every netlify function that calls GHL is metered here or is a li
 //   noGhlCall        -- imports a GHL library for non-GHL helpers only and never calls its GHL export
 const COVERAGE = {
   metered: HANDLERS.map(([n]) => n + '.ts'),
-  indirectMetered: ['repair-approval-status.ts'],
+  /* Bones R3 ACCEPT: repair-approval-recheck (Check again) is a write-session endpoint whose ONLY GHL requests are GETs, sent
+     through the target transport's readFetch -- metered like repair-approval-status. */
+  indirectMetered: ['repair-approval-status.ts', 'repair-approval-recheck.ts'],
   excluded: ['property-answer.ts', 'ghl-write.ts', 'ghl-disposition.ts', 'generate-contract-pdf.ts', 'ghl-contract-send-readback.ts',
     'ghl-executed-artifact-upload.ts', 'call-log-barrier.ts', 'current-offer-barrier.ts', 'repair-approval-save.ts'],
   retiredGated: ['voice-authorize.ts', 'voice-twiml.ts'],

@@ -32,13 +32,15 @@ const LABELS = ["Opportunity", "Contact", "Operation", "Operator", "Total", "Com
 const HEX64 = /^[0-9a-f]{64}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
-/** The canonical repair payload (server-recomputed; incomplete estimates never reach admission). */
+/** The canonical repair payload (server-recomputed; estimates that are not approvable never reach admission).
+ *  `complete` (Captain 2026-11-21): true when every row was answered; false when untouched "Not asked" rows remain
+ *  (unknown, not in the total). Earlier notes all carry true and parse unchanged. */
 export type RepairPayload = {
   opportunityId: string;
   contactId: string;
   operator: string;
   total: number;
-  complete: true;
+  complete: boolean;
   lineCount: number;
   basisDigest: string;
 };
@@ -74,10 +76,10 @@ function parseCurrency(s: string): number | null {
 export function validatePayload(p: unknown): RepairPayload | null {
   if (!isPlain(p) || !exactKeys(p, ["opportunityId", "contactId", "operator", "total", "complete", "lineCount", "basisDigest"])) return null;
   if (!lineSafe(p.opportunityId) || !lineSafe(p.contactId) || !lineSafe(p.operator)) return null;
-  if (canonicalCurrency(p.total) === null || p.complete !== true) return null;
+  if (canonicalCurrency(p.total) === null || typeof p.complete !== "boolean") return null;
   if (typeof p.lineCount !== "number" || !Number.isSafeInteger(p.lineCount) || p.lineCount < 1) return null;
   if (typeof p.basisDigest !== "string" || !HEX64.test(p.basisDigest)) return null;
-  return Object.freeze({ opportunityId: p.opportunityId, contactId: p.contactId, operator: p.operator, total: p.total as number, complete: true, lineCount: p.lineCount, basisDigest: p.basisDigest });
+  return Object.freeze({ opportunityId: p.opportunityId, contactId: p.contactId, operator: p.operator, total: p.total as number, complete: p.complete, lineCount: p.lineCount, basisDigest: p.basisDigest });
 }
 
 /** P = sha256(canonical({schema, ...payload})). opId-free: opId does not exist until admission. */
@@ -89,7 +91,7 @@ export type EvidenceOp = { opId: string; admittedAt: string };
 
 /** The exact evidence note body E(op, payload). */
 export function renderEvidence(op: EvidenceOp, p: RepairPayload): string {
-  const values = [p.opportunityId, p.contactId, op.opId, p.operator, canonicalCurrency(p.total), "true", String(p.lineCount), p.basisDigest, payloadDigest(p), op.admittedAt];
+  const values = [p.opportunityId, p.contactId, op.opId, p.operator, canonicalCurrency(p.total), p.complete ? "true" : "false", String(p.lineCount), p.basisDigest, payloadDigest(p), op.admittedAt];
   return [EVIDENCE_HEADER, ...LABELS.map((l, i) => `${l}: ${values[i]}`)].join("\n");
 }
 
@@ -114,9 +116,9 @@ export function parseEvidence(body: unknown): ParsedEvidence | null {
   }
   const [opportunityId, contactId, opId, operator, totalText, complete, lineCountText, basisDigest, digestLine, admittedAt] = v;
   const total = parseCurrency(totalText);
-  if (total === null || complete !== "true" || !/^[1-9]\d{0,8}$/.test(lineCountText)) return null;
+  if (total === null || (complete !== "true" && complete !== "false") || !/^[1-9]\d{0,8}$/.test(lineCountText)) return null;
   if (!HEX64.test(digestLine) || !ISO.test(admittedAt) || !lineSafe(opId)) return null;
-  const payload = validatePayload({ opportunityId, contactId, operator, total, complete: true, lineCount: Number(lineCountText), basisDigest });
+  const payload = validatePayload({ opportunityId, contactId, operator, total, complete: complete === "true", lineCount: Number(lineCountText), basisDigest });
   if (!payload) return null;
   if (renderEvidence({ opId, admittedAt }, payload) !== body) return null;
   return { opId, admittedAt, payload, digestLine };

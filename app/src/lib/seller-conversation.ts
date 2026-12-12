@@ -2,6 +2,12 @@
  * B15-03 / INV-103 -- Revision 6 guided seller conversation, slices 1-2
  * (Captain GO 2026-11-02; plan Boards\B15-03\REV6_FINAL_INTEGRATION_PLAN_JEFF_20261102).
  *
+ * Seller Workspace Plan v3, Part 1 (Captain GO 2026-11-24, Docs/SELLER_WORKSPACE_PLAN_v3_20261124.md): the
+ * question ORDER and wording follow the approved Version 3 design (IAOS-Seller-Workspace-Chrome.html, sha256
+ * 39720696...): an opening and the V3 seller topics, with the Captain's D4 rulings applied -- Reason for selling,
+ * As-is sale fit and the Summary read-back are KEPT; size, bedrooms and bathrooms are grouped under Property
+ * verification; Price expectations is its own activity after the last seller question.
+ *
  * Pure: data and lookups only. No React, no I/O, no GHL identifiers, no writes.
  *
  * WORDING IS DATA. Every spoken line, transition and follow-up lives in
@@ -10,31 +16,33 @@
  * ids, `fields` and `onRecord` keys -- never the wording -- so a copy change
  * is an edit to `say` / `then` / `followUps` alone.
  *
- * SOURCE IS SHOWN, NOT SILENTLY PROMOTED. Each line carries `source`:
- *   - "rev6-settled": Revision 6 wording W1-W6, settled 2026-10-15
- *     (IAOS_REV6_INTEGRATION_PLAN_AMENDMENT_2 section 0 / H.3);
- *   - "rev6-candidate": Revision 6 wording used as the initial hosted-Test
- *     candidate by Captain ruling 2026-11-02; not yet approved word-for-word.
- * The eight previously approved lines stay, unchanged, in
- * `seller-call-script.ts` (the Full Script reference). This module does not
- * import, edit or replace them.
+ * ANSWERS LIVE IN STABLE BUCKETS. A question is a STEP; each of its fields stores its value in an answer bucket
+ * (`field.store`, default the question's own id). Version 3 asks occupancy and timing inside the first topic, so
+ * those two fields keep their existing buckets ("occupancy", "timing"): the save plan, the kept browser drafts and
+ * the structured call note read exactly the buckets they read before.
  *
- * Text is copied verbatim from the Revision 6 prototype
- * (IAOS-Seller-Conversation-Revision-6.html, sha256 ae25ea02...), including
- * its final question order and its Price override (R6:87-88). Removed by the
- * 2026-10-15 ruling and therefore absent here: the permission and interest
- * controls and the "If interested:" cue.
+ * THE CALL NOTE IS UNCHANGED. `noteFor` projects the buckets onto the FROZEN v1 note schema
+ * (seller-conversation-note.ts), in its own order, whatever order the questions are asked in. Fields marked
+ * `local` (no verified IAOS mapping: the ideal outcome, who else must agree, sale complications, living area,
+ * bedrooms, bathrooms, price flexibility) are NOT in that schema: they stay drafts in this browser only and are
+ * never sent anywhere. No new carrier, field or state is introduced.
+ *
+ * SOURCE IS SHOWN, NOT SILENTLY PROMOTED. Each line carries `source`.
  *
  * NEVER BLOCKING. Nothing here makes an answer a precondition for anything.
  * A question nobody answered is "unanswered": never zero, false, None or
  * an assumed value.
  */
+import { SELLER_CONVERSATION_V1_SCHEMA } from "./seller-conversation-note";
 
-export type ScriptSource = "rev6-settled" | "rev6-candidate" | "captain-2026-11-03";
+export type ScriptSource = "rev6-settled" | "rev6-candidate" | "captain-2026-11-03" | "v3-2026-11-24" | "captain-2026-11-25" | "captain-2026-12-04";
 export const SOURCE_LABEL: Record<ScriptSource, string> = {
   "rev6-settled": "Rev 6 wording (settled 2026-10-15)",
   "rev6-candidate": "Rev 6 Test candidate (Captain to review)",
   "captain-2026-11-03": "Captain's wording (hosted Test, 2026-11-03)",
+  "v3-2026-11-24": "Seller Workspace Version 3 (settled 2026-11-24)",
+  "captain-2026-11-25": "Captain's walkthrough correction (2026-11-25)",
+  "captain-2026-12-04": "Captain's wording (approved 2026-12-04)",
 };
 
 export type OpeningId = "cold" | "inbound" | "follow_up";
@@ -42,35 +50,64 @@ export type Opening = { id: OpeningId; label: string; say: string; source: Scrip
 
 /** `{firstName}` and `{street}` are filled by `fillLine`; an unknown value stays a visible placeholder. */
 export const OPENINGS: readonly Opening[] = [
-  { id: "cold", label: "Cold Outreach", source: "rev6-candidate",
-    say: "Hey {firstName}, this is Brad Thompson. I'm a real estate investor calling about your property on {street}. Have you ever considered selling it?" },
+  { id: "cold", label: "Cold Outreach", source: "captain-2026-11-25",
+    say: "Hey {firstName}, this is Brad Thompson. I'm a real estate investor calling about your property on {street}. Are you the owner and have you ever considered selling it?" },
   { id: "inbound", label: "Inbound Inquiry", source: "rev6-candidate",
     say: "Hey {firstName}, this is Brad Thompson. I'm following up on your inquiry about selling your property on {street}. What are you hoping to accomplish with the sale?" },
   { id: "follow_up", label: "Follow-up", source: "rev6-candidate",
     say: "Hey {firstName}, this is Brad Thompson. We spoke about your property on {street}, and I'm following up on our conversation. What's changed since we last talked?" },
 ];
-/** Shown after any opening (Rev 6 transition, without the removed "If interested:" condition). */
+/** The Rev 6 transition after an opening. Version 3 asks it as the first seller topic ("goal"), so the card no longer repeats it. */
 export const OPENING_THEN = { say: "If everything worked out exactly the way you’d want, what would that look like for you?", source: "rev6-candidate" as ScriptSource };
 
 /** Stable answer-entry kinds. Changing wording never changes these. */
-export type ControlKind = "text" | "textarea" | "date" | "money" | "choice";
-/**
- * `ghl`: the GHL record this answer corresponds to, shown on the control (Captain 2026-11-03: GHL-backed
- * fields are visibly distinct and named). Slice A is DRAFT-ONLY: nothing is written, and every such
- * control is labelled NOT SAVED.
- */
-export type AnswerField = { id: string; label: string; kind: ControlKind; options?: readonly string[]; hint?: string; ghl?: string };
+/** "combo": an editable dropdown -- the listed options, or any typed value (beds 3, baths 2.5). */
+export type ControlKind = "text" | "textarea" | "date" | "money" | "choice" | "combo" | "timing" | "yesno";
 
+/** The question steps, in no particular order (QUESTIONS gives the order). */
 export type QuestionId =
-  | "opening" | "address" | "ownership" | "occupancy" | "reason"
-  | "timing" | "price" | "asis" | "condition" | "summary";
+  | "opening" | "goal" | "reason" | "address"
+  | "complications" | "condition" | "asis" | "price" | "summary";
+/**
+ * Answer buckets: every step's own id, plus existing buckets asked inside another step -- "occupancy" and "timing"
+ * (inside "goal") and "ownership" (the owner dropdown, inside Opening/Owner). "authority" is kept only so a draft
+ * saved before the 2026-11-25 correction still loads; no step asks it now.
+ */
+export type AnswerKey = QuestionId | "occupancy" | "timing" | "ownership" | "authority";
 
-/** Keys of the existing read projections a question can show (see `onRecordFor`). */
-export type OnRecordKey = "address" | "complications" | "occupancy" | "timing" | "price" | "condition" | "summary";
+/**
+ * `ghl`: the GHL record this answer corresponds to, shown on the control (Captain 2026-11-03). `store`: the answer
+ * bucket (default: the question's id). `local`: no verified IAOS field mapping -- kept as a browser draft only,
+ * never saved and never in the call note.
+ */
+export type AnswerField = {
+  id: string; label: string; kind: ControlKind; options?: readonly string[]; hint?: string; ghl?: string; store?: AnswerKey; local?: boolean;
+  /** Fields sharing a row id sit on one line (City, State, ZIP). */
+  row?: string;
+  /** A choice shown as this default while unanswered. Displayed only: opening the screen records nothing. */
+  unconfirmedDefault?: string;
+  /** The line to ask for this one answer (shown above its control). */
+  ask?: string;
+  /**
+   * Captain 2026-11-25: an answer with no field of its own in the frozen v1 note, carried as ONE labelled line at the end
+   * of the note's General notes ("<noteLine>: <value>") -- the existing call note, saved by the existing path. Entered
+   * once; the operator's own General notes text is not changed.
+   */
+  noteLine?: string;
+  /** INV-147: extra detail, never the answer itself. Alone it leaves the question open. */
+  optional?: boolean;
+  placeholder?: string;
+  /** INV-147: where an earlier free-text answer goes when one of `options` replaces it (a field of the same step). */
+  keepEarlierIn?: string;
+};
+
+/** Which activity a step belongs to: Talk to Seller, or Price Expectations (its own activity, Plan v3 Part 1). */
+export type ConversationActivity = "talk" | "price";
 
 export type Question = {
   id: QuestionId;
   title: string;
+  activity: ConversationActivity;
   /** The spoken line; for "opening" the selected Opening is spoken instead. */
   say: string;
   /** Other approved ways to ask the same question (shown as "Or:"). */
@@ -80,53 +117,92 @@ export type Question = {
   followUps: readonly string[];
   source: ScriptSource;
   fields: readonly AnswerField[];
-  onRecord: OnRecordKey | null;
 };
 
 /** The exact three values `contact.occupancy` permits (INV95); Rev 6's "Other" is not one of them. */
 export const OCCUPANCY_CHOICES = ["Owner Occupied", "Tenant Occupied", "Vacant"] as const;
+/** As-is Sale Fit (Captain GO 2026-12-04, INV-147). Saved as the existing v1 "As-is answer". */
+export const ASIS_CHOICES = ["Prefers selling as-is", "Open to either option, depending on price", "Considering making some repairs",
+  "Prefers to complete repairs before selling", "Undecided", "Other"] as const;
+/** Version 3's price flexibility answer (a local draft: no IAOS field). "Unknown" is simply not answered. */
+export const PRICE_FLEXIBILITY_CHOICES = ["Open to discussing price", "Firm on price"] as const;
+/**
+ * Preferred timing (Captain 2026-11-26, third walkthrough): two choices, stored as ONE line of text in the existing
+ * timing bucket (the Transaction assumptions closing/possession answer):
+ *   ASAP     -- "ASAP", or "ASAP; preferred closing date: YYYY-MM-DD" when the optional date is given;
+ *   Flexible -- "Flexible", or "Flexible: Within 3 months" / "Flexible: Within 6 months" / "Flexible: 6 months or longer".
+ * ASAP is DISPLAYED as the choice for a new answer but records nothing until the operator clicks it or enters a date
+ * (the same rule as Opening/Owner). Dates already entered are preserved: an earlier "Specific date: YYYY-MM-DD" shows
+ * as the preferred closing date and the stored text is unchanged until edited. Any other earlier text is kept as is.
+ */
+export const TIMING_CHOICES = ["ASAP", "Flexible"] as const;
+export const FLEXIBLE_WINDOWS = ["Within 3 months", "Within 6 months", "6 months or longer"] as const;
+export type TimingValue =
+  | { kind: "none" }
+  | { kind: "asap"; date: string }
+  | { kind: "flexible"; window: string }
+  | { kind: "earlier"; text: string };
+export function parseTiming(v: string): TimingValue {
+  const t = v.trim();
+  if (t === "") return { kind: "none" };
+  if (t === "ASAP") return { kind: "asap", date: "" };
+  let m = /^ASAP; preferred closing date: (\d{4}-\d{2}-\d{2})$/.exec(t);
+  if (m) return { kind: "asap", date: m[1] };
+  m = /^Specific date: (\d{4}-\d{2}-\d{2})$/.exec(t);   // entered before 2026-11-26: the date is preserved
+  if (m) return { kind: "asap", date: m[1] };
+  if (t === "Flexible") return { kind: "flexible", window: "" };
+  m = /^Flexible: (.+)$/.exec(t);
+  if (m && (FLEXIBLE_WINDOWS as readonly string[]).includes(m[1])) return { kind: "flexible", window: m[1] };
+  return { kind: "earlier", text: v };
+}
+export function formatTiming(t: { kind: "asap"; date: string } | { kind: "flexible"; window: string }): string {
+  if (t.kind === "asap") return t.date ? `ASAP; preferred closing date: ${t.date}` : "ASAP";
+  return t.window ? `Flexible: ${t.window}` : "Flexible";
+}
+export const YES_NO = ["Yes", "No"] as const;
+/** Captain 2026-11-25: who the operator is speaking with. "Owner" is the displayed default, never an assumed answer. */
+export const OWNERSHIP_CHOICES = ["Owner", "Multiple owners", "Agent", "Not owner"] as const;
+export const BEDROOM_CHOICES = ["1", "2", "3", "4", "5"] as const;
+export const BATHROOM_CHOICES = ["1", "1.5", "2", "2.5", "3", "3.5"] as const;
 
 /**
- * Rev 6 final order (prototype re-sort): Opening, then nine questions. Captain 2026-11-03 (hosted Test,
- * INV-103): exact Ownership / Price-alternate / As-is wording, the "Reason for selling" label, and ONE
- * answer control per question (a specific field plus notes only where the Captain listed it).
+ * Version 3 order: Opening, then the seller topics (with Reason for selling, As-is sale fit and the Summary
+ * read-back kept by the Captain's D4 ruling), then Price expectations as its own activity.
  */
 export const QUESTIONS: readonly Question[] = [
-  { id: "opening", title: "Opening", say: "", then: null, source: "rev6-candidate", onRecord: null,
-    followUps: ["Confirm you’re speaking with the right person. If they are not interested or request no further contact, end respectfully and follow the existing contact-preference workflow."],
-    fields: [{ id: "response", label: "Response / context", kind: "textarea" }] },
-  { id: "address", title: "Property address", source: "rev6-settled", onRecord: "address",
-    say: "Just to make sure I’m looking at the right property, can I confirm the address?", then: null,
-    followUps: ["Check a unit or apartment when relevant. Formatting alone does not prove property identity."],
-    fields: [
-      { id: "street", label: "Street", kind: "text", ghl: "Deal property address (Test)" },
-      { id: "unit", label: "Unit", kind: "text", ghl: "Deal property address (Test)" },
-      { id: "city", label: "City", kind: "text", ghl: "Deal property address (Test)" },
-      { id: "state", label: "State", kind: "text", ghl: "Deal property address (Test)" },
-      { id: "zip", label: "ZIP", kind: "text", ghl: "Deal property address (Test)" },
-    ] },
-  { id: "ownership", title: "Ownership & decision-makers", source: "captain-2026-11-03", onRecord: "complications",
-    say: "Is the property owned in your name, or is anyone else involved in making the decision to sell?",
-    then: "Would it make sense to include them in the next conversation so everybody has the same information?",
+  { id: "opening", title: "Opening/Owner", activity: "talk", say: "", then: null, source: "rev6-candidate",
     followUps: [
-      "Individual, joint, entity-held, inherited or trust-held?",
-      "Is probate or another legal process involved?",
-      "Is there anything with the property or ownership that you think could complicate a sale?",
+      "Confirm you’re speaking with the right person. If they are not interested or request no further contact, end respectfully and follow the existing contact-preference workflow.",
+      "Is anyone else involved in deciding whether to sell? Would it make sense to include them in the next conversation?",
       "Verbal statements do not establish authority to sell.",
     ],
-    fields: [{ id: "owners", label: "Owner / decision-maker", kind: "textarea" }] },
-  { id: "occupancy", title: "Occupancy", source: "rev6-settled", onRecord: "occupancy",
-    say: "Is anyone living in the property right now, or is it vacant?",
-    then: "Is there anything about the living situation or lease that we should take into account?",
+    fields: [
+      { id: "owners", label: "Speaking with", kind: "choice", options: OWNERSHIP_CHOICES, store: "ownership", unconfirmedDefault: "Owner" },
+      { id: "response", label: "Response / context", kind: "textarea" },
+    ] },
+  { id: "goal", title: "What the seller wants", activity: "talk", source: "v3-2026-11-24",
+    say: "If everything worked out exactly the way you’d want, what would that look like for you?",
+    then: "Is there a particular reason for that timing, or do you have some flexibility?",
     followUps: [
+      "What is driving that timeline?",
+      "What would you most like to avoid during the sale?",
+      "Besides price, what matters most to you?",
+      "What could get in the way of selling?",
       "If occupied: Is that you living there, or do you have tenants?",
-      "Ask about lease arrangements, move-out preferences, or utilities as relevant. Arrange access at the next-step discussion.",
     ],
     fields: [
-      { id: "occupancy", label: "Occupancy", kind: "choice", options: OCCUPANCY_CHOICES, ghl: "Contact · Occupancy Status" },
-      { id: "lease", label: "Occupancy notes", kind: "textarea" },
+      { id: "goal", label: "Ideal outcome", kind: "textarea", local: true },
+      { id: "occupancy", label: "Occupancy", kind: "choice", options: OCCUPANCY_CHOICES, ghl: "Contact · Occupancy Status", store: "occupancy" },
+      { id: "lease", label: "Occupancy notes", kind: "textarea", store: "occupancy" },
+      { id: "timing", label: "Preferred timing", kind: "timing", ghl: "Transaction assumptions · Closing / possession", store: "timing",
+        ask: "Ideally, when would you like to have the property sold?" },
+      { id: "foreclosureRisk", label: "Foreclosure risk", kind: "yesno", ask: "Is there a risk of foreclosure?",
+        noteLine: "Foreclosure risk (seller-reported)" },
+      { id: "foreclosure", label: "Foreclosure sale date", kind: "date",
+        noteLine: "Foreclosure sale date (seller-reported)",
+        hint: "Kept separate from the preferred closing date, and saved as its own labelled line in the call note." },
     ] },
-  { id: "reason", title: "Reason for selling", source: "rev6-candidate", onRecord: null,
+  { id: "reason", title: "Reason for selling", activity: "talk", source: "rev6-candidate",
     say: "Can you tell me the reason for wanting to move or sell?",
     then: "Got it. And ideally, what would you like to see happen with the property?",
     followUps: [
@@ -136,12 +212,52 @@ export const QUESTIONS: readonly Question[] = [
       "What happens if you decide to keep it for now?",
     ],
     fields: [{ id: "reason", label: "Reason for selling", kind: "textarea", ghl: "Deal · Seller Reason (Test)" }] },
-  { id: "timing", title: "Timing", source: "rev6-settled", onRecord: "timing",
-    say: "If everything worked out the way you’d want, when would you like to have the property sold?",
-    then: "Is there a particular reason for that timing, or do you have some flexibility?",
-    followUps: ["Would you need time after closing to move?", "Is there anything that might delay a sale?"],
-    fields: [{ id: "timing", label: "Timing", kind: "text", ghl: "Transaction assumptions · Closing / possession" }] },
-  { id: "price", title: "Price expectations", source: "captain-2026-11-03", onRecord: "price",
+  { id: "address", title: "Property verification", activity: "talk", source: "v3-2026-11-24",
+    say: "Just so I'm looking at the right place, can I confirm the property address?",
+    then: "About how big is the house, and how many bedrooms and bathrooms does it have?",
+    followUps: [
+      "Check a unit or apartment when relevant. Formatting alone does not prove property identity.",
+      "The address is filled from the contact. Correct anything the seller changes; Confirm & Next confirms the property only when the address still matches the contact.",
+    ],
+    fields: [
+      { id: "street", label: "Street", kind: "text", ghl: "Deal property address (Test)" },
+      { id: "unit", label: "Unit", kind: "text", ghl: "Deal property address (Test)" },
+      { id: "city", label: "City", kind: "text", ghl: "Deal property address (Test)", row: "csz" },
+      { id: "state", label: "State", kind: "text", ghl: "Deal property address (Test)", row: "csz" },
+      { id: "zip", label: "ZIP", kind: "text", ghl: "Deal property address (Test)", row: "csz" },
+      { id: "sqft", label: "Living area (sq ft)", kind: "text", local: true },
+      { id: "beds", label: "Bedrooms", kind: "combo", options: BEDROOM_CHOICES, local: true, row: "rooms" },
+      { id: "baths", label: "Bathrooms", kind: "combo", options: BATHROOM_CHOICES, local: true, row: "rooms" },
+    ] },
+  { id: "complications", title: "Sale complications", activity: "talk", source: "v3-2026-11-24",
+    say: "Is there anything with the property or ownership that you think could complicate a sale?", then: null,
+    followUps: ["Is probate or another legal process involved?", "Are there liens, unpaid taxes or code issues you know of?"],
+    fields: [{ id: "complications", label: "Ownership or sale complications", kind: "textarea", local: true }] },
+  { id: "condition", title: "Condition & repairs", activity: "talk", source: "v3-2026-11-24",
+    say: "Can you walk me through what you think the property needs?",
+    then: "Okay. And if somebody were going to buy it today, what do you think they’d need to fix or update?",
+    followUps: [
+      "Any plumbing, electrical, foundation, or water issues you’re aware of?",
+      "Have you done any major updates recently?",
+      "Is there anything else about its condition I should know?",
+      "Seller estimates remain unverified for underwriting.",
+    ],
+    fields: [{ id: "overall", label: "Condition in the seller's words", kind: "textarea" }] },
+  { id: "asis", title: "As-is sale fit", activity: "talk", source: "captain-2026-12-04",
+    say: "Would selling the property exactly as it sits be something you’d consider?",
+    alternates: ["What if you could sell it exactly as it sits, with no repairs or cleanup, leave behind anything you don't want, and close on a timeline that works for you? Would that take some weight off your shoulders?"],
+    then: null,
+    followUps: [
+      "Which part of that would matter most to you?",
+      "What would you need to feel comfortable exploring that option?",
+      "Continue into condition, clarify their priorities, or go directly to Summary & next step. Your choice; no automatic rejection.",
+      "These are possibilities to explore, not approved offer or possession terms.",
+    ],
+    fields: [
+      { id: "priorities", label: "As-is answer", kind: "choice", options: ASIS_CHOICES, keepEarlierIn: "notes" },
+      { id: "notes", label: "Additional notes (optional)", kind: "textarea", placeholder: "Anything else the seller mentioned...", noteLine: "As-is additional notes", optional: true },
+    ] },
+  { id: "price", title: "Price expectations", activity: "price", source: "captain-2026-11-03",
     say: "What price were you hoping to get for the property?",
     alternates: ["What would you need to walk away with from the sale for this to make sense?"],
     then: "And how did you arrive at that number?",
@@ -152,30 +268,12 @@ export const QUESTIONS: readonly Question[] = [
       "An asking price does not authorize an offer.",
     ],
     fields: [
-      { id: "amount", label: "Seller's stated price ($)", kind: "money", ghl: "Seller price position", hint: "What the seller said. Not an offer, and never saved over the asking price." },
-      { id: "basis", label: "Price notes", kind: "textarea" },
+      { id: "amount", label: "Seller price ($)", kind: "money", ghl: "Seller price", hint: "What the seller said. Not an offer, and never saved over the asking price." },
+      { id: "net", label: "Seller needs to net (optional)", kind: "text", noteLine: "Seller needs to net", optional: true,
+        hint: "In the seller's own words. Kept apart from the price, and never used as a price or an offer." },
+      { id: "flex", label: "Price flexibility", kind: "choice", options: PRICE_FLEXIBILITY_CHOICES, local: true },
     ] },
-  { id: "asis", title: "As-is sale fit", source: "captain-2026-11-03", onRecord: null,
-    say: "What if you could sell it exactly as it sits, with no repairs or cleanup, leave behind anything you don't want, and close on a timeline that works for you? Would that take some weight off your shoulders?",
-    then: "Is that something you'd consider?",
-    followUps: [
-      "Which part of that would matter most to you?",
-      "What would you need to feel comfortable exploring that option?",
-      "Continue into condition, clarify their priorities, or go directly to Summary & next step. Your choice; no automatic rejection.",
-      "These are possibilities to explore, not approved offer or possession terms.",
-    ],
-    fields: [{ id: "priorities", label: "As-is answer", kind: "textarea" }] },
-  { id: "condition", title: "Condition & repairs", source: "rev6-settled", onRecord: "condition",
-    say: "Tell me a little about the house. How would you describe its overall condition?",
-    then: "Okay. And if somebody were going to buy it today, what do you think they’d need to fix or update?",
-    followUps: [
-      "Any plumbing, electrical, foundation, or water issues you’re aware of?",
-      "Have you done any major updates recently?",
-      "Is there anything else about its condition I should know?",
-      "Seller estimates remain unverified for underwriting.",
-    ],
-    fields: [{ id: "overall", label: "Condition (seller's words)", kind: "textarea" }] },
-  { id: "summary", title: "Summary & next step", source: "rev6-candidate", onRecord: "summary",
+  { id: "summary", title: "Summary & next step", activity: "talk", source: "rev6-candidate",
     say: "Let me make sure I’ve got everything right. Did I understand your situation correctly?",
     then: "Thanks, that gives me a much better picture. I’d like to review the property information and see whether the numbers and terms could make sense. I don’t want to throw out a number without doing that homework.",
     followUps: [
@@ -191,6 +289,27 @@ export const QUESTIONS: readonly Question[] = [
 ];
 
 export const QUESTION_INDEX: Record<QuestionId, number> = Object.fromEntries(QUESTIONS.map((q, i) => [q.id, i])) as Record<QuestionId, number>;
+/** Captain 2026-11-25: Price expectations sits immediately before Summary & next step. */
+export const PRICE_INDEX: number = QUESTION_INDEX.price;
+export const SUMMARY_INDEX: number = QUESTION_INDEX.summary;
+
+/** The bucket a field's value lives in. */
+export function bucketOf(q: Question, f: AnswerField): AnswerKey {
+  return f.store ?? q.id;
+}
+/**
+ * Every field of every bucket (bucket -> field ids), for the strict draft reader: what QUESTIONS asks, plus every
+ * field of the frozen v1 note schema (Price notes is no longer asked but stays a valid, empty note field) and the
+ * retired "Who else decides" answer, so a draft kept before the 2026-11-25 correction still loads whole.
+ */
+export const FIELDS_BY_BUCKET: ReadonlyMap<string, ReadonlySet<string>> = (() => {
+  const m = new Map<string, Set<string>>();
+  const add = (b: string, f: string) => { if (!m.has(b)) m.set(b, new Set()); m.get(b)!.add(f); };
+  for (const q of QUESTIONS) for (const f of q.fields) add(bucketOf(q, f), f.id);
+  for (const s of SELLER_CONVERSATION_V1_SCHEMA) for (const f of s.fields) add(s.id, f.id);
+  add("authority", "who");
+  return m;
+})();
 
 /** Replaces {firstName}/{street}; a missing value stays visible as [first name] / [street] -- never guessed. */
 export function fillLine(text: string, ctx: { firstName: string | null; street: string | null }): string {
@@ -206,17 +325,17 @@ export type QuestionDraft = { fields: Readonly<Record<string, string>>; mark: Ma
 export type ConversationDraft = {
   opening: OpeningId;
   current: number;
-  answers: Readonly<Partial<Record<QuestionId, QuestionDraft>>>;
+  answers: Readonly<Partial<Record<AnswerKey, QuestionDraft>>>;
   notes: string;
 };
 export const EMPTY_CONVERSATION: ConversationDraft = Object.freeze({ opening: "cold", current: 0, answers: Object.freeze({}), notes: "" }) as ConversationDraft;
 
-/** Typing never clears a mark the operator set, and a mark never discards typed text. */
-export function withField(d: ConversationDraft, q: QuestionId, field: string, value: string): ConversationDraft {
+/** Typing never clears a mark the operator set, and a mark never discards typed text. `q` is the answer bucket. */
+export function withField(d: ConversationDraft, q: AnswerKey, field: string, value: string): ConversationDraft {
   const prev = d.answers[q] ?? { fields: {}, mark: null };
   return { ...d, answers: { ...d.answers, [q]: { fields: { ...prev.fields, [field]: value }, mark: prev.mark } } };
 }
-export function withMark(d: ConversationDraft, q: QuestionId, mark: Mark | null): ConversationDraft {
+export function withMark(d: ConversationDraft, q: AnswerKey, mark: Mark | null): ConversationDraft {
   const prev = d.answers[q] ?? { fields: {}, mark: null };
   return { ...d, answers: { ...d.answers, [q]: { fields: prev.fields, mark } } };
 }
@@ -226,8 +345,53 @@ export function moveTo(d: ConversationDraft, index: number): ConversationDraft {
   return i === d.current ? d : { ...d, current: i };
 }
 
+/** Removes one field's draft value, so the field shows what is known again (e.g. after its save is confirmed). */
+export function withoutField(d: ConversationDraft, q: AnswerKey, field: string): ConversationDraft {
+  const prev = d.answers[q];
+  if (!prev || !Object.prototype.hasOwnProperty.call(prev.fields, field)) return d;
+  const fields = { ...prev.fields };
+  delete fields[field];
+  return { ...d, answers: { ...d.answers, [q]: { fields, mark: prev.mark } } };
+}
+
+/**
+ * Known values shown in place of an UNTOUCHED field (Captain 2026-11-25: the address prefilled from the contact; the
+ * Seller price on record). Keys are "bucket.field". A field the operator has typed in -- even emptied -- keeps the
+ * operator's value. Display and decisions only: the kept browser draft stays exactly what was typed.
+ */
+export type KnownValues = Readonly<Record<string, string>>;
+export function withKnown(d: ConversationDraft, known: KnownValues): ConversationDraft {
+  let out = d;
+  for (const [k, v] of Object.entries(known)) {
+    const dot = k.indexOf(".");
+    const b = k.slice(0, dot) as AnswerKey, f = k.slice(dot + 1);
+    const a = out.answers[b];
+    if (a && Object.prototype.hasOwnProperty.call(a.fields, f)) continue;
+    if (v === "") continue;
+    out = { ...out, answers: { ...out.answers, [b]: { fields: { ...(a?.fields ?? {}), [f]: v }, mark: a?.mark ?? null } } };
+  }
+  return out;
+}
+
+/** The draft value of one field of one step ("" when blank). */
+export function fieldValue(d: ConversationDraft, q: Question, f: AnswerField): string {
+  return d.answers[bucketOf(q, f)]?.fields[f.id] ?? "";
+}
 export function hasDraftText(a: QuestionDraft | undefined): boolean {
   return !!a && Object.values(a.fields).some((v) => v.trim() !== "");
+}
+/** True when any of the step's own fields (in whatever bucket) holds text: the seller already answered it. Optional detail
+ *  (INV-147) is not an answer: what a seller needs to net leaves their price open. */
+export function stepHasText(d: ConversationDraft, q: Question): boolean {
+  return q.fields.some((f) => !f.optional && fieldValue(d, q, f).trim() !== "");
+}
+/** One answer, as entered. A choice that replaces an earlier free-text answer keeps that text in its notes field (INV-147). */
+export function withAnswer(d: ConversationDraft, q: Question, f: AnswerField, value: string): ConversationDraft {
+  const next = withField(d, bucketOf(q, f), f.id, value);
+  const earlier = fieldValue(d, q, f).trim();
+  const keep = f.keepEarlierIn ? q.fields.find((x) => x.id === f.keepEarlierIn) : undefined;
+  if (!keep || earlier === "" || (f.options ?? []).includes(earlier)) return next;
+  return withField(next, bucketOf(q, keep), keep.id, [fieldValue(d, q, keep), earlier].filter((x) => x.trim() !== "").join("\n"));
 }
 
 /* ---------- status ---------- */
@@ -246,8 +410,9 @@ export const STATUS_LABEL: Record<AnswerStatus, string> = {
  * The opening has no record of its own: it is answered only by this call's text.
  */
 export function questionStatus(q: QuestionId, d: ConversationDraft, onRecord: OnRecord): AnswerStatus {
+  const step = QUESTIONS[QUESTION_INDEX[q]];
   const a = d.answers[q];
-  if (hasDraftText(a)) return "draft";
+  if (step && stepHasText(d, step)) return "draft";
   if (a?.mark === "seller_doesnt_know") return "seller_doesnt_know";
   if (a?.mark === "skipped") return "skipped";
   if ((onRecord[q] ?? []).length > 0) return "on_record";
@@ -267,30 +432,41 @@ export function nextOpenQuestion(from: number, statuses: readonly AnswerStatus[]
 /* ---------- The structured call note (Captain C8, 2026-11-03; plan A7) ---------- */
 
 export type NoteRow =
-  | { kind: "question"; id: QuestionId; heading: string; dontKnow: boolean; answers: { fieldId: string; label: string; value: string }[] }
+  | { kind: "question"; id: string; heading: string; dontKnow: boolean; answers: { fieldId: string; label: string; value: string }[] }
   | { kind: "general"; id: "general"; heading: string; value: string };
 
 /**
- * THE one projection of this call's note, used by the editable Call notes panel and the read-only Summary
- * view alike, so the two can never differ. Every question in QUESTIONS order (Opening through Summary and its
- * follow-up date), then General notes. Values are the draft text exactly as typed ("" when blank -- shown
- * blank, never "Unanswered"); "Seller doesn't know" is a flag the views print literally. Draft only: nothing
- * here is saved, and no recorded GHL value is mixed in. (Replaces the earlier Saved/Draft recap, which the
- * Captain's 2026-11-03 ruling superseded.)
+ * THE one projection of this call's note: the FROZEN v1 schema (seller-conversation-note.ts), every bucket it carries
+ * in that schema's own order and headings, then General notes. Values are the draft text exactly as typed ("" when
+ * blank). "Seller doesn't know" is the mark on that same bucket. Fields marked `local` are not in the schema and are
+ * never part of the note. Draft only: nothing here is saved, and no recorded GHL value is mixed in.
  */
 export function noteFor(d: ConversationDraft): NoteRow[] {
-  const rows: NoteRow[] = QUESTIONS.map((q, i) => {
-    const a = d.answers[q.id];
+  const rows: NoteRow[] = SELLER_CONVERSATION_V1_SCHEMA.map((s) => {
+    const a = d.answers[s.id as AnswerKey];
     return {
       kind: "question" as const,
-      id: q.id,
-      heading: i === 0 ? q.title : `${i}. ${q.title}`,
+      id: s.id,
+      heading: s.heading,
       dontKnow: a?.mark === "seller_doesnt_know",
-      answers: q.fields.map((f) => ({ fieldId: f.id, label: f.label, value: a?.fields[f.id] ?? "" })),
+      answers: s.fields.map((f) => ({ fieldId: f.id, label: f.label, value: a?.fields[f.id] ?? "" })),
     };
   });
-  rows.push({ kind: "general", id: "general", heading: "General notes", value: d.notes });
+  const lines = QUESTIONS.flatMap((q) => q.fields.filter((f) => f.noteLine).map((f) => ({ label: f.noteLine as string, value: fieldValue(d, q, f).trim() })))
+    .filter((l) => l.value !== "").map((l) => `${l.label}: ${l.value}`);
+  rows.push({ kind: "general", id: "general", heading: "General notes", value: lines.length ? [d.notes, ...lines].filter((x) => x !== "").join("\n") : d.notes });
   return rows;
+}
+
+/** The Summary read-back: every step in the order asked, each field as labelled on screen, local drafts flagged. */
+export type ReadBackRow = { id: QuestionId; heading: string; dontKnow: boolean; answers: { fieldId: string; label: string; value: string; local: boolean }[] };
+export function readBackFor(d: ConversationDraft): ReadBackRow[] {
+  return QUESTIONS.map((q, i) => ({
+    id: q.id,
+    heading: i === 0 ? q.title : `${i}. ${q.title}`,
+    dontKnow: d.answers[q.id]?.mark === "seller_doesnt_know",
+    answers: q.fields.map((f) => ({ fieldId: f.id, label: f.label, value: fieldValue(d, q, f), local: !!f.local })),
+  }));
 }
 
 /* ---------- guidance: the existing engine's pick, mapped (never re-derived) ---------- */
@@ -299,7 +475,7 @@ export function noteFor(d: ConversationDraft): NoteRow[] {
 export const QUESTION_FOR_CATEGORY: Readonly<Record<string, QuestionId | null>> = {
   property_identity: "address",
   repairs_condition: "condition",
-  transaction_assumptions: "timing",
+  transaction_assumptions: "goal",
   seller_price_position: "price",
   arv: null,
   deal_economics: null,
@@ -324,14 +500,35 @@ export type OnRecordInput = {
   occupancy: { kind: "value"; value: string } | { kind: "empty" } | { kind: "unrecognised"; raw: string };
   /** Latest Transaction assumptions record for this deal (either version), or null. */
   transaction: { at: string; transactionStructure: TaField; closingPossession: TaField; titleComplications: TaField } | null;
-  /** Latest Seller price position for this deal, or null. */
-  sellerPrice: { at: string; kind: "price"; price: number } | { at: string; kind: "refused" } | null;
+  /** The latest Seller price for this deal (lib/seller-price.ts: the latest entry across its existing records), or null. */
+  sellerPrice: { at: string; kind: "price"; price: number; source: string } | { at: string; kind: "refused"; source: string } | null;
+  /** Earlier Seller price figures, newest first (history; never the current one). */
+  sellerPriceEarlier?: readonly { at: string; price: number; source: string }[];
   /** Opportunity asking price (the resolved known fact), or null. */
   askingPrice: number | null;
   /** Resolved repairs figure and where it came from, or null. */
   repairs: { amount: number; provenance: string } | null;
   /** Latest bounded call outcome for this deal, or null. */
   outcome: { kind: "accept" | "follow_up" | "pass"; at: string; followUpAt: string | null } | null;
+  /**
+   * B15-30 / INV-140 (resume): this deal's latest SAVED conversation note (lib/seller-conversation-note.ts), or absent.
+   * Its non-blank answers are on record (source "Call notes saved <date>"), so a resumed call does not ask them again.
+   * A bucket the seller did not know stays open. Absent: nothing here changes.
+   */
+  savedCall?: { at: string; questions: readonly { id: string; dontKnow: boolean; answers: Readonly<Record<string, string>> }[] } | null;
+};
+
+/** B15-30 / INV-140: source prefix of on-record items that come from this deal's saved call notes. */
+export const SAVED_CALL_SOURCE = "Call notes saved";
+/** Saved note bucket -> today's question, and each saved control's label (the frozen v1 schema's ids). */
+const SAVED_TO_QUESTION: Readonly<Record<string, QuestionId>> = {
+  opening: "opening", ownership: "opening", address: "address", occupancy: "goal", timing: "goal",
+  reason: "reason", price: "price", asis: "asis", condition: "condition", summary: "summary",
+};
+const SAVED_FIELD_LABEL: Readonly<Record<string, string>> = {
+  response: "Response / context", owners: "Speaking with", street: "Street", unit: "Unit", city: "City", state: "State", zip: "ZIP",
+  occupancy: "Occupancy", lease: "Occupancy notes", reason: "Reason for selling", timing: "Timing", amount: "Seller's stated price ($)",
+  basis: "Price notes", priorities: "As-is answer", earlier: "Earlier as-is answer", overall: "Condition (seller's words)", next: "Summary & agreed next step", followup: "Follow-up date",
 };
 
 const day = (iso: string) => {
@@ -350,24 +547,25 @@ export function onRecordFor(r: OnRecordInput): OnRecord {
   if (r.address) add("address", { label: "Address on the contact", value: r.address, source: "GHL contact address" });
   if (r.identityConfirmedAt) add("address", { label: "Property identity", value: "Confirmed for this deal", source: `Property identity note, ${day(r.identityConfirmedAt)}` });
 
-  if (r.occupancy.kind === "value") add("occupancy", { label: "Occupancy", value: r.occupancy.value, source: "GHL contact Occupancy Status" });
-  else if (r.occupancy.kind === "unrecognised") add("occupancy", { label: "Occupancy", value: `Unrecognised value "${r.occupancy.raw}"`, source: "GHL contact Occupancy Status" });
+  if (r.occupancy.kind === "value") add("goal", { label: "Occupancy", value: r.occupancy.value, source: "GHL contact Occupancy Status" });
+  else if (r.occupancy.kind === "unrecognised") add("goal", { label: "Occupancy", value: `Unrecognised value "${r.occupancy.raw}"`, source: "GHL contact Occupancy Status" });
 
   if (r.transaction) {
     const src = `Transaction assumptions note, ${day(r.transaction.at)}`;
     const closing = taText(r.transaction.closingPossession);
-    if (closing !== null) add("timing", { label: "Closing / possession", value: closing, source: src });
+    if (closing !== null) add("goal", { label: "Closing / possession", value: closing, source: src });
     const title = taText(r.transaction.titleComplications);
-    if (title !== null) add("ownership", { label: "Title complications", value: title, source: src });
+    if (title !== null) add("complications", { label: "Title complications", value: title, source: src });
     const structure = taText(r.transaction.transactionStructure);
     if (structure !== null) add("summary", { label: "Transaction structure", value: structure, source: src });
   }
 
   if (r.sellerPrice) {
     add("price", r.sellerPrice.kind === "price"
-      ? { label: "Seller price position", value: usd(r.sellerPrice.price), source: `Seller price position note, ${day(r.sellerPrice.at)}` }
-      : { label: "Seller price position", value: "Seller declined to state a price", source: `Seller price position note, ${day(r.sellerPrice.at)}` });
+      ? { label: "Seller price", value: usd(r.sellerPrice.price), source: `${r.sellerPrice.source}, ${day(r.sellerPrice.at)}` }
+      : { label: "Seller price", value: "Seller declined to state a price", source: `${r.sellerPrice.source}, ${day(r.sellerPrice.at)}` });
   }
+  for (const e of r.sellerPriceEarlier ?? []) add("price", { label: "Earlier seller price", value: usd(e.price), source: `${e.source}, ${day(e.at)}` });
   if (r.askingPrice !== null) add("price", { label: "Asking price", value: usd(r.askingPrice), source: "Opportunity asking price" });
 
   if (r.repairs) add("condition", { label: "Repairs figure", value: usd(r.repairs.amount), source: r.repairs.provenance });
@@ -375,6 +573,18 @@ export function onRecordFor(r: OnRecordInput): OnRecord {
   if (r.outcome) {
     const when = r.outcome.kind === "follow_up" && r.outcome.followUpAt ? `; follow-up ${day(r.outcome.followUpAt)}` : "";
     add("summary", { label: "Last call outcome", value: `${OUTCOME_TEXT[r.outcome.kind]}${when}`, source: `Call outcome note, ${day(r.outcome.at)}` });
+  }
+
+  if (r.savedCall) {
+    const src = `${SAVED_CALL_SOURCE} ${day(r.savedCall.at)}`;
+    for (const q of r.savedCall.questions) {
+      const to = SAVED_TO_QUESTION[q.id];
+      if (!to || q.dontKnow) continue;
+      for (const [field, value] of Object.entries(q.answers)) {
+        if (value.trim() === "") continue;
+        add(to, { label: SAVED_FIELD_LABEL[field] ?? field, value: value.trim(), source: src });
+      }
+    }
   }
   return out;
 }

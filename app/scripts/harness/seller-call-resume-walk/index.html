@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>IAOS finish-and-resume (local walkthrough, fictional data)</title>
+    <style>#walk-controls button { border: 1px solid #6B7280; border-radius: 4px; padding: 1px 6px; background: #1F2937; color: #E5E7EB; cursor: pointer; }</style>
+    <script>
+      /* Local walkthrough only (scripts/harness/seller-call-resume-walk/serve.cjs). A placeholder write session so the
+         page's existing writers run, and Save at Summary enabled as the Test projection would enable it. Every request
+         is answered by the in-memory fixture on this machine. */
+      window.__iaosHarnessOverride = { writeSession: true, sellerConversationSave: true };
+      /* The walkthrough clock: a stored offset shifts this page's Date (and only this page), so a callback three days
+         out can be shown coming due. "Now" removes it. */
+      (function () {
+        var off = Number(localStorage.getItem('walkClockOffsetMs') || 0);
+        if (!off) return;
+        var D = Date;
+        function W() {
+          var a = Array.prototype.slice.call(arguments);
+          if (!(this instanceof W)) return new D(D.now() + off).toString();
+          return a.length ? new (Function.prototype.bind.apply(D, [null].concat(a)))() : new D(D.now() + off);
+        }
+        W.prototype = D.prototype;
+        W.now = function () { return D.now() + off; };
+        W.UTC = D.UTC; W.parse = D.parse;
+        window.Date = W;
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <div id="walk-controls" style="position:fixed;left:10px;bottom:10px;z-index:99999;background:#111827;color:#E5E7EB;border:1px solid #F59E0B;border-radius:8px;padding:8px 10px;font:12px/1.4 system-ui,sans-serif;max-width:340px;box-shadow:0 4px 14px rgba(0,0,0,.5)">
+      <div style="font-weight:700;color:#FCD34D">Walkthrough controls (local, fictional data)</div>
+      <div>The next note save will: <b id="walk-mode">…</b></div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin:6px 0">
+        <button data-mode="ok">Succeed</button>
+        <button data-mode="refuse">Be refused</button>
+        <button data-mode="uncertain-landed">Be uncertain (it landed)</button>
+        <button data-mode="uncertain-lost">Be uncertain (it was lost)</button>
+      </div>
+      <div>Clock: <b id="walk-clock">…</b></div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin:6px 0">
+        <button id="walk-clock-now">Now</button>
+        <button id="walk-clock-fri">Fri Dec 4, 9:55 AM CT</button>
+      </div>
+      <div><span id="walk-writes">0</span> saves reached the fixture. <button id="walk-reset">Reset fixture</button></div>
+      <div style="margin-top:4px"><a href="/" style="color:#93C5FD">Dashboard</a> · <a href="/contacts/alexMorganContact/seller-call" style="color:#93C5FD">Seller Call (Alex Morgan)</a></div>
+    </div>
+    <script>
+      (function () {
+        const modeText = { ok: 'succeed', refuse: 'be refused', 'uncertain-landed': 'be uncertain (it landed)', 'uncertain-lost': 'be uncertain (it was lost)' };
+        async function show(r) { const s = await r.json(); document.getElementById('walk-mode').textContent = modeText[s.mode] || s.mode; document.getElementById('walk-writes').textContent = String(s.writes); }
+        document.querySelectorAll('#walk-controls [data-mode]').forEach((b) => b.addEventListener('click', () => fetch('/__walk/fault?mode=' + b.dataset.mode, { method: 'POST' }).then(show)));
+        document.getElementById('walk-reset').addEventListener('click', () => fetch('/__walk/reset', { method: 'POST' }).then(() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} location.reload(); }));
+        const off = Number(localStorage.getItem('walkClockOffsetMs') || 0);
+        document.getElementById('walk-clock').textContent = new Date().toLocaleString('en-US', { timeZone: 'America/Chicago', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' CT' + (off ? ' (shifted)' : '');
+        document.getElementById('walk-clock-now').addEventListener('click', () => { localStorage.removeItem('walkClockOffsetMs'); location.reload(); });
+        document.getElementById('walk-clock-fri').addEventListener('click', () => {
+          const target = Date.parse('2026-12-04T15:55:00.000Z');   // 9:55 AM CST
+          const real = Date.now() - off;
+          localStorage.setItem('walkClockOffsetMs', String(target - real)); location.reload();
+        });
+        setInterval(() => fetch('/__walk/state').then(show).catch(() => {}), 1500);
+        fetch('/__walk/state').then(show);
+      })();
+    </script>
+    <script type="module" src="/scripts/harness/app-routes/main.tsx"></script>
+  </body>
+</html>

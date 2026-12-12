@@ -271,6 +271,12 @@ jobs:
         run: node app/scripts/test-seller-conversation.cjs
       - name: Seller conversation Save at Summary -- note carrier format/parse, save plan, per-item results, no resend of uncertain or confirmed items, ledger guard, Production refusal, flag DISABLED (INV-103, B15-03 slice C) — 115 offline checks
         run: node app/scripts/test-seller-conversation-save.cjs
+      - name: Finish-and-resume seller call -- research list, callback block, resume brief, saved-call on-record, callback deal (B15-30 / INV-140) — 30 offline checks
+        run: node app/scripts/test-b15-30-research-callback.cjs
+      - name: Unresolved conversation save survives leaving the page -- kept, restored as uncertain, never resent, Check again read-only (B15-30 / INV-140) — 17 offline checks
+        run: node app/scripts/test-b15-30-unresolved-recovery.cjs
+      - name: One callback per property, the Follow-Up reason and the single time field, property cancellation, unresolved cancellation (B15-30 / INV-140) — 33 offline checks
+        run: node app/scripts/test-b15-30-deal-callbacks.cjs
 
       - name: Current Offer save coordinator — serialized per deal, unresolved block, protected Accept (PR 126) — 67 offline checks
         run: node app/scripts/test-current-offer-save-coordinator.cjs
@@ -299,7 +305,7 @@ jobs:
 
       - name: Next best question, incl. operator checklist routing (Pass 1 F34) — 66 offline checks
         run: node app/scripts/test-next-best-question.cjs
-      - name: Guided next step per deal -- derived from records, an override never skips an input, offer review is the operator decision (B15-30, INV-140) — 27 checks (+ Previous / Next and the agreement destination, Captain 2026-11-20)
+      - name: Guided next step per deal -- derived from records, an override never skips an input, offer review is the operator decision; repairs follow the shared approval rule (B15-30, INV-140; Captain D5) — 40 checks (+ Previous / Next, the agreement destination and one Repairs position, Captain 2026-11-20/21)
         run: node app/scripts/test-b15-30-deal-next-step-model.cjs
 
       - name: Call log, call-outcome wording, queue placement, contact isolation and Do Not Call wiring — 84 offline checks
@@ -375,6 +381,8 @@ jobs:
         run: node app/scripts/test-b15-01-repair-policy.cjs
       - name: Wholesaler net proceeds (INV-134, B15-26)
         run: node app/scripts/test-wholesaler-net-proceeds.cjs
+      - name: Spread warnings at the Current Offer -- shared classifier, Seller Call wiring, mutation controls (INV-134, B15-26) — 34 checks
+        run: node app/scripts/test-b15-26-spread-warnings.cjs
       - name: Count labels and accounting (INV-128, B15-19)
         run: node app/scripts/test-b15-19-count-accounting.cjs
       # The real-page suites (Seller Call, Contacts, Pipeline, Mailers, shell labels, Lead Queue) need Chromium.
@@ -404,7 +412,7 @@ jobs:
       - name: B1 repair-save completion -- owned transport, dispatch reservation/send gate, verifier, single-use CLOSE, abandonment, reader, omitted customFields read as zero entries (INV-134) — 140 checks
         run: node app/scripts/test-repair-completion.cjs
 
-      - name: B1 repair approval integration (enabled for Test; switch-off path checked) -- committed switch, save/status handlers, server recompute, auth, duplicates, blocking, display, disabled path unchanged, Test-only scoping, omitted customFields display (INV-134) — 53 checks
+      - name: B1 repair approval integration (enabled for Test; switch-off path checked) -- committed switch, save/status handlers, server recompute, auth, duplicates, blocking, display, disabled path unchanged, Test-only scoping, omitted customFields display (INV-134) ; untouched Not asked rows admissible (Captain 2026-11-21) — 55 checks
         run: node app/scripts/test-repair-approval-integration.cjs
       - name: Repair save whole-save deadline (B15-26 B1, r4; pinned SDK) — 60 offline checks
         run: node app/scripts/test-repair-save-deadline.cjs
@@ -468,6 +476,20 @@ jobs:
         run: node app/scripts/test-b15-07-calendar-reliability.cjs
       - name: Get Comps stays on one line and its reason wraps below at 640/480px; wide layout unchanged, real App (Pass 1 F44) — 26 checks
         run: node app/scripts/test-b15-44-get-comps-layout.cjs
+      - name: Comparable Sales "Is this file for this property?" -- File loaded with the sale count, deal-address confirmation in focus, nothing valued or approvable before it, Wrong file — remove writes nothing, subject-first subdivision chips with Yes, ZIP information never a block; the same file selected again asks again; real page (INV-131, B15-22) — 53 checks
+        run: node app/scripts/test-b15-22-inv131-file-check.cjs
+      - name: Historical ARV "view the sales behind this approval" -- evidence saved and verified in a local stand-in BEFORE the ARV; retries safe (503, lost answer, bad read-back, refused ARV); per-deal history with sales and decisions from a fresh browser; second deal cannot see the first; older approvals labelled summary only; stand-in off = unchanged; a failed notes or evidence read stays UNKNOWN with Read again, Approve re-reads first; real Underwriting page (INV-131, B15-22) — 52 checks
+        run: node app/scripts/test-b15-22-inv131-history.cjs
+      - name: New offers need verified saved sales matching the ARV approval, real Seller Call page (INV-131, B15-22) -- 51 checks
+        run: node app/scripts/test-b15-22-offer-sales.cjs
+      - name: An ARV belongs to the selected deal's own property -- missing, incomplete, conflicting or unreadable deal address stops Approve, Override and Get Comps with zero writes; an imported file never follows to another deal (INV-131, B15-22) -- 47 checks
+        run: node app/scripts/test-b15-22-inv131-subject.cjs
+      - name: Reopening a deal keeps its readiness override; a genuine change cancels it once, real Seller Call page (INV-141, B15-22)
+        run: node app/scripts/test-b15-22-inv141-reopen.cjs
+      - name: A new offer needs a known repair approval AND verified saved sales; neither read cancels an override, real Seller Call page (INV-161, B15-22)
+        run: node app/scripts/test-b15-22-inv161-combined.cjs
+      - name: One seller, two deals -- the selected-property and offer-readiness safeguards together, real Seller Call page (INV-160, B15-22)
+        run: node app/scripts/test-b15-22-inv160-two-deals.cjs
       - name: Offer Readiness decision panel starting state, loading lockout and per-deal choice, real Seller Call page (Pass 1 F33) — 31 checks, floor 24
         run: node app/scripts/test-b15-33-readiness-panel.cjs
       - name: Keyboard focus never lands under the stuck deal rail (Tab/Shift+Tab, 5 widths, resize without reload, rail growth, away/back) and header chips wrap, real App (narrow-width F3/F1) — 692 checks
@@ -478,15 +500,19 @@ jobs:
         run: node app/scripts/test-seller-conversation-rendered.cjs
       - name: Seller conversation Save at Summary on the real Seller Call page -- flag off shows the plan with zero writes; harness-enabled save writes in order and reports confirmed/refused/uncertain per item; drafts kept; no automatic or duplicate resend; Check again; leave warning; autosave sections integrated when on, unchanged when off (INV-103, B15-03 slice C) — 64 checks
         run: node app/scripts/test-seller-conversation-save-rendered.cjs
+      - name: Seller Call leave warning after a confirmed Save -- a Reason carried by the confirmed note no longer prompts; an edited Reason, another unsaved answer, an uncertain or refused note still prompt on the in-app link and full-page navigation; write count unchanged (INV-101, B15-04) — 31 checks
+        run: node app/scripts/test-b15-04-inv101-leave-after-save.cjs
+      - name: Seller Call repairs approval -- one deliberate Confirm of the shown amount, approval only after the note is saved, stale deal or amount refused, Test evidence and legacy contact honoured, exact cents (Jess D1-D4) — 19 checks
+        run: node app/scripts/test-repairs-approval-seller-call.cjs
       - name: Seller Call conversation drafts kept per deal and operator through reload, closed tab and another seller; corrupted records refused (B15-04) — 17 checks
         run: node app/scripts/test-b15-04-conversation-drafts.cjs
       - name: Seller Call conversation draft removed only when Save confirms every item; refused or uncertain keeps it; only content the confirmed save covers (B15-04) — 15 checks
         run: node app/scripts/test-b15-04-conversation-drafts-save.cjs
-      - name: Seller Call guided step panel, two deals of one seller -- own step after switch and reload, no stale-deal flash, one Next action visible at 1440x900, one instruction after an override, deep links focus the exact field (repairs, Assignment Mode, ARV) and return to the same deal, a named deal that is unavailable is never replaced, seller switch, no guidance writes (B15-30, INV-140) — 26 checks
+      - name: Seller Call guided step panel, two deals of one seller -- own step after switch and reload, no stale-deal flash, one Next action visible at 1440x900, one instruction after an override, deep links focus the exact field (repairs, Assignment Mode, ARV) and return to the same deal, a named deal that is unavailable is never replaced, seller switch, no guidance writes, D5 confirm the recorded repair total, exact cents; one Repairs position for Previous / Next (B15-30, INV-140; Captain D5; 2026-11-21) — 33 checks
         run: node app/scripts/test-b15-30-deal-next-step.cjs
       - name: 'Seller Call guided navigation -- after an agreement "Next: open Contract Ready" opens that deal; Previous beside Next steps back through the deal''s guided fields and Next moves forward again; drafts kept (an unsaved Current Offer across the Underwriting round trip), zero writes (Captain 2026-11-20; Bones REVISE 2026-11-21) — 21 checks'
         run: node app/scripts/test-b15-30-guided-navigation.cjs
-      - name: B1 repair approval ENABLED path on the real page, offline (committed switch on for Test; legacy viewer served the switch-off capability) (INV-134) — 81 checks
+      - name: B1 repair approval ENABLED path on the real page, offline (committed switch on for Test; legacy viewer served the switch-off capability); untouched Not asked rows approvable with one explicit approval (INV-134; Captain 2026-11-21) — 93 checks
         run: node app/scripts/test-repair-approval-browser.cjs
       # Both Production negotiation settings against the real write scope and barrier rules; floor 105
       # (NB6-NB8: a live, unspent reservation for A's deal is refused on B, then writes A once; 23770f6).
@@ -510,6 +536,10 @@ jobs:
         run: node app/scripts/test-b15-27b-drafts.cjs
       - name: Seller Call -- recovery and note appends bound to their contact (B15-27b P3, P4) — 34 checks
         run: node app/scripts/test-b15-27b-seller-call.cjs
+      - name: Seller Call spread warnings, rendered -- adequate, below minimum, negative, typed offer, sticky-bar layout (INV-134, B15-26) — 21 checks
+        run: node app/scripts/test-b15-26-seller-call-spread.cjs
+      - name: End-buyer cost labels, Deal Calculator and Underwriting, source + rendered (INV-134, B15-26) — 20 checks
+        run: node app/scripts/test-b15-26-end-buyer-labels.cjs
       - name: Notice isolation and deal-bound outcomes (B15-27b r2) — 23 checks
         run: node app/scripts/test-b15-27b-r2.cjs
       - name: Reconciliation bound to the exact contact; call-log operator bound before the reservation (B15-27b r3) — 13 checks
@@ -610,6 +640,15 @@ jobs:
 
       - name: INV-95 named write boundaries and affected regressions
         run: node app/scripts/test-inv95.cjs
+      - name: 'Repairs approval rule -- one shared rule (deal-and-amount evidence, $0, blank, legacy contact), Test evidence parsed exactly like the server, incl. Complete: false (Jess D1-D4, 2026-11-20; 2026-11-21) — 14 checks'
+        run: node app/scripts/test-repair-approval-ledger.cjs
+      - name: Repairs approval server note guard -- a stale deal or amount is refused before anything is sent; Test evidence cannot be posted as a plain note (Jess D4) — 11 checks
+        run: node app/scripts/test-repair-approval-guard.cjs
+
+      - name: INV-104 acceptance safety -- the server records an agreement only with Offer Readiness derived from fresh records (objective, or a current override); readiness decisions checked against current evidence; an offer saved but refused is reported truthfully (Bones 2026-11-10) - 24 checks
+        run: node app/scripts/test-inv104-acceptance-safety.cjs
+      - name: Repairs approval client/server parity -- Seller Call and the server readiness check (B15-05) agree whether the selected deal's exact repair amount is approved; the Agreement accept follows (Jeff integration blocker) — 14 checks
+        run: node app/scripts/test-repairs-approval-parity.cjs
 
       - name: Contact deal stage + Contract Workspace pointer, contact-change guards (Pass 1 F38, PR 129) — 17 offline checks
         run: node app/scripts/test-contact-deal-status.cjs

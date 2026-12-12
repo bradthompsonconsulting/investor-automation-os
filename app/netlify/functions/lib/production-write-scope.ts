@@ -54,11 +54,14 @@ import type { GhlConfig } from "../../../shared/ghl-config";
 import { evaluateContractEnvironment } from "./contract-production-readiness";
 import { parseArvApprovalNote } from "../../../src/lib/arv-approval-note";
 import { parseDealCalculationNote } from "../../../src/lib/deal-calculation-carrier";
+/* B15-30 / INV-140 (Captain GO 2026-12-02): one property's callback cancellation -- refused in Production (local only). */
+import { parseCallbackCancelNote } from "../../../src/lib/callback-cancel-note";
 import { parseOutcomeNote } from "../../../src/lib/seller-call-outcome";
 import { parsePropertyIdentityConfirmationNote, parseTransactionAssumptionsNote, parseSellerPricePositionNote, parseReadinessHumanActionNote, parseReadinessDecisionInvalidationNote, parseContractReadyChecklistNote } from "../../../src/lib/seller-call-readiness-carriers";
 import { parseNegotiationOverrideNote } from "../../../src/lib/seller-call-negotiation-override-note";
 import { parseSellerPositionNote } from "../../../src/lib/seller-call-seller-position-note";
 import { parseSellerConversationNote } from "../../../src/lib/seller-conversation-note";
+import { parseRepairApprovalNote } from "../../../src/lib/repair-approval-ledger";
 import { parseBuyerEntityOverrideNote, parsePartySignerFactsNote, parsePropertyLegalDescriptionFactsNote, parseLeaseDisclosureFactsNote, parseEarnestMoneyOptionFactsNote, parseTitleSurveyFactsNote, parsePropertyConditionFactsNote, parseClosingPossessionFactsNote, parseSettlementExpenseFactsNote, parseRepresentationFactsNote, parseAddendaApplicabilityFactsNote, parseSellerEquitableInterestDisclosureNote, parseAttorneyManualFieldDispositionNote, parseSellerNoticeConfirmationFactsNote, parseBuyerBusinessConfigFactsNote, parseSellerSigningModelNote } from "../../../src/lib/seller-contract-facts-carriers";
 import { parseBradContractAuthorizationNote } from "../../../src/lib/contract-authorization-carriers";
 import { parseDispositionHandoffNote } from "../../../src/lib/contract-disposition-handoff-carriers";
@@ -175,6 +178,9 @@ export const PRODUCTION_NOTE_SCOPE: ReadonlyArray<{ parse: (body: string) => unk
   // B15-03 slice C: the structured seller conversation note -- refused in Production unconditionally in this slice
   // (no class permits it; a separate Production-scope GO is required).
   { parse: parseSellerConversationNote, allow: null },
+  // Repairs approval (Jess D1, 2026-11-20): the deal-and-amount approval note targets Test -- refused in Production
+  // unconditionally (hosted writes need a separate authorization).
+  { parse: parseRepairApprovalNote, allow: null },
   { parse: parseReadinessDecisionInvalidationNote, allow: null },
   { parse: parseContractReadyChecklistNote, allow: null },
   { parse: parseNegotiationOverrideNote, allow: null },
@@ -184,6 +190,7 @@ export const PRODUCTION_NOTE_SCOPE: ReadonlyArray<{ parse: (body: string) => unk
   { parse: parseContractProjectionSyncNote, allow: null },
   // B15-25 Phase 2: the Deal Calculation note is Test only -- refused in Production.
   { parse: parseDealCalculationNote, allow: null },
+  { parse: parseCallbackCancelNote, allow: null },
 ];
 
 /** Matches `contract-production-readiness.ts`'s own GHL identifier shape. */

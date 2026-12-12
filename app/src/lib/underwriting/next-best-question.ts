@@ -238,8 +238,8 @@ function materialUnknownQuestionText(r: MaterialUnknownReason): string {
 const MISSING_INPUT_LABEL: Record<string, string> = {
   arv: "ARV",
   repairs: "the repair estimate",
-  sellingCostPct: "the selling cost percentage",
-  closingCost: "the closing cost estimate",
+  sellingCostPct: "the end-buyer selling cost percentage",
+  closingCost: "the end-buyer closing cost estimate",
   monthlyCarry: "the monthly holding cost",
   holdMonths: "the hold period",
   buyerProfitPct: "the buyer profit percentage",

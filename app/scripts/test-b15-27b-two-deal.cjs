@@ -85,9 +85,11 @@ run({
       if (!(await panel.evaluate((el) => el.open))) await panel.locator('summary').first().click();
       await page.getByTestId('readiness-approve-button').click();
       await until(async () => (await page.getByTestId('readiness-human-action-current').count()) > 0, 'approved');
-      const price = page.getByTestId('seller-price-position-input');
-      await price.fill('431000');
-      await price.evaluate((el) => el.blur());
+      // Captain walkthrough 2026-11-30: the seller price is changed where it is entered -- Price expectations, saved by
+      // Confirm & Next (the same Seller price position record the removed Deal tools box wrote), so the decision goes stale.
+      await page.getByTestId('sc-nav-price').click();
+      await page.getByTestId('sc-field-price-amount').fill('431000');
+      await page.getByTestId('sc-next').click();
     };
 
     // ── Fixture sanity: the two deals coincide, and the route reaches deal 2 ──

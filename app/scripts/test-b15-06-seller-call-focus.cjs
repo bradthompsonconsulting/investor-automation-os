@@ -383,7 +383,16 @@ async function main() {
   }
   const openScript = async (page) => { await page.getByTestId('view-full-script').click(); await page.getByTestId('full-script-drawer').waitFor(); await page.waitForTimeout(150); };
   /* Opens Notes if it is closed (pressing the button on an open panel would close it). */
-  const openNotes = async (page) => { if ((await page.getByTestId('seller-call-notes-panel').count()) > 0) return; await page.getByTestId('seller-call-notes-toggle').focus(); await page.keyboard.press('Enter'); await page.getByTestId('seller-call-notes-panel').waitFor(); await page.waitForTimeout(150); };
+  /* Seller Workspace layout (Captain 2026-11-30): where Call Notes has no room beside the work (under 1040 px of
+     conversation, e.g. 1280x800), the Notes button opens the Call Notes drawer; the notes history is then opened from the
+     drawer's own "Notes history" button, which switches the drawer to the separate read-only history. */
+  const openNotes = async (page) => { if ((await page.getByTestId('seller-call-notes-panel').count()) > 0) return;
+    if ((await page.getByTestId('seller-call-notes-toggle').getAttribute('data-opens')) === 'call-notes') {
+      if ((await page.getByTestId('sc-notes-history').count()) === 0) await page.getByTestId('seller-call-notes-toggle').click();
+      await page.getByTestId('sc-notes-history').click();
+      await page.getByTestId('seller-call-notes-panel').waitFor(); await page.waitForTimeout(150); return;
+    }
+ await page.getByTestId('seller-call-notes-toggle').focus(); await page.keyboard.press('Enter'); await page.getByTestId('seller-call-notes-panel').waitFor(); await page.waitForTimeout(150); };
   const openBadge = (page) => page.evaluate(() => { const d = document.querySelector('[data-testid="seller-call-sticky-bar"] details'); if (d) d.open = true; return !!d; });
 
   /* ═══ 1-3: desktop and laptop focus ═══ */
@@ -596,14 +605,20 @@ async function main() {
     await page.waitForTimeout(120);
     const esc = await page.evaluate(() => ({ panel: !!document.querySelector('[data-testid="seller-call-notes-panel"]'), script: !!document.querySelector('[data-testid="full-script-drawer"]'),
       focus: document.activeElement && document.activeElement.getAttribute('data-testid') }));
-    check('notes: Escape inside closes Notes only; focus returns to the Notes button', !esc.panel && esc.script && esc.focus === 'seller-call-notes-toggle', JSON.stringify(esc));
+    const notesReturn = (await page.getByTestId('sc-notes-history').count()) ? 'sc-notes-history' : 'seller-call-notes-toggle';
+    check('notes: Escape closes history only and returns focus to the opener', !esc.panel && esc.script && esc.focus === notesReturn, JSON.stringify(esc));
     await openNotes(page);
     await page.getByTestId('seller-call-notes-close').click();
     await page.waitForTimeout(120);
     const closed = await page.evaluate(() => ({ panel: !!document.querySelector('[data-testid="seller-call-notes-panel"]'), focus: document.activeElement && document.activeElement.getAttribute('data-testid') }));
-    check('notes: the close button closes it; focus returns to the Notes button', !closed.panel && closed.focus === 'seller-call-notes-toggle', JSON.stringify(closed));
+    const closeReturn = (await page.getByTestId('sc-notes-history').count()) ? 'sc-notes-history' : 'seller-call-notes-toggle';
+    check('notes: the close button closes history and returns focus to the opener', !closed.panel && closed.focus === closeReturn, JSON.stringify(closed));
     const valuesAfter = await page.evaluate(pageState);
-    check('notes: answers, figures and deal unchanged by opening and closing panels', JSON.stringify(valuesBefore) === JSON.stringify(valuesAfter));
+    /* Seller Workspace layout (Captain 2026-11-30): while a side panel narrows the page, Call Notes moves off the page into
+       its drawer, so its inputs are not in this DOM snapshot; they are compared without it here (their draft surviving
+       resizes and tab switches is proven in test-seller-workspace-layout). Every other answer, figure and the deal: unchanged. */
+    const noCallNotes = (v) => ({ ...v, values: v.values.filter((x) => !/^(sc-note-field-|sc-call-notes=)/.test(x)) });
+    check('notes: answers, figures and deal unchanged by opening and closing panels', JSON.stringify(noCallNotes(valuesBefore)) === JSON.stringify(noCallNotes(valuesAfter)));
 
     /* Contact isolation: B's reads are held back; the open panel must never show A's notes for B. */
     await openNotes(page);

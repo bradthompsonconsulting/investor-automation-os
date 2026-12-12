@@ -258,7 +258,8 @@ function client(behaviour = {}) {
   });
   await check('page: offer failures and note failures return WITHOUT appending an accept note', () => {
     assert.ok(/if \(result\.stage === "offer_failed" \|\| result\.stage === "offer_unconfirmed"\) \{\s*setOutcomeActionError\(offerSaves\.unresolvedMessage\(acceptOppId\) \?\? result\.message\);\s*return;\s*\}/.test(PAGE_NC));
-    assert.ok(/if \(result\.stage === "note_failed"\) \{\s*setOutcomeActionError\(result\.message\);\s*return;\s*\}/.test(PAGE_NC));
+    // INV-104: a refused acceptance (the offer saved, the agreement provably not recorded) also returns here.
+    assert.ok(/if \(result\.stage === "note_failed" \|\| result\.stage === "acceptance_refused"\) \{\s*setOutcomeActionError\(result\.message\);\s*return;\s*\}/.test(PAGE_NC));
   });
   await check('page: the Accept toggle and the Accept form render only while confirmAcceptOffered(latestOutcome?.kind)', () => {
     assert.ok(/\{!confirmAcceptOffered\(latestOutcome\?\.kind\) \? \(\s*<span data-testid="call-outcome-accept-recorded"/.test(PAGE));

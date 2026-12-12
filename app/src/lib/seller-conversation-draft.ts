@@ -7,10 +7,13 @@
  * question index out of range -- refuses the whole record (null), never a partial apply. An untouched conversation
  * (the empty draft, also after text was typed and erased) serializes to "", which the store treats as "nothing kept".
  */
-import { EMPTY_CONVERSATION, OPENINGS, QUESTIONS, type ConversationDraft, type Mark, type QuestionDraft, type QuestionId } from "./seller-conversation";
+import { EMPTY_CONVERSATION, FIELDS_BY_BUCKET, OPENINGS, QUESTIONS, type AnswerKey, type ConversationDraft, type Mark, type QuestionDraft } from "./seller-conversation";
 
 const MARKS: readonly Mark[] = ["skipped", "seller_doesnt_know"];
-const FIELDS_BY_QUESTION: ReadonlyMap<string, ReadonlySet<string>> = new Map(QUESTIONS.map((q) => [q.id, new Set(q.fields.map((f) => f.id))]));
+/* Seller Workspace Plan v3 Part 1: answers are keyed by their bucket (a step id, or "occupancy" / "timing", which Version 3
+   asks inside the first topic). The accepted keys are exactly the buckets and fields QUESTIONS defines. */
+const FIELDS_BY_QUESTION: ReadonlyMap<string, ReadonlySet<string>> = FIELDS_BY_BUCKET;
+const BUCKETS: readonly AnswerKey[] = [...FIELDS_BY_BUCKET.keys()] as AnswerKey[];
 const OPENING_IDS: ReadonlySet<string> = new Set(OPENINGS.map((o) => o.id));
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -18,13 +21,13 @@ const sameKeys = (o: Record<string, unknown>, keys: readonly string[]) => Object
 
 /** The draft without answers that hold nothing (every field "" and no mark), in question order. */
 function compact(d: ConversationDraft): ConversationDraft {
-  const answers: Partial<Record<QuestionId, QuestionDraft>> = {};
-  for (const q of QUESTIONS) {
-    const a = d.answers[q.id];
+  const answers: Partial<Record<AnswerKey, QuestionDraft>> = {};
+  for (const b of BUCKETS) {
+    const a = d.answers[b];
     if (!a) continue;
     const fields: Record<string, string> = {};
     for (const [k, v] of Object.entries(a.fields)) if (v !== "") fields[k] = v;
-    if (Object.keys(fields).length > 0 || a.mark !== null) answers[q.id] = { fields, mark: a.mark };
+    if (Object.keys(fields).length > 0 || a.mark !== null) answers[b] = { fields, mark: a.mark };
   }
   return { opening: d.opening, current: d.current, answers, notes: d.notes };
 }
@@ -46,7 +49,7 @@ export function parseConversationDraft(raw: string): ConversationDraft | null {
   if (typeof v.opening !== "string" || !OPENING_IDS.has(v.opening)) return null;
   if (typeof v.current !== "number" || !Number.isInteger(v.current) || v.current < 0 || v.current >= QUESTIONS.length) return null;
   if (typeof v.notes !== "string" || !isPlainObject(v.answers)) return null;
-  const answers: Partial<Record<QuestionId, QuestionDraft>> = {};
+  const answers: Partial<Record<AnswerKey, QuestionDraft>> = {};
   for (const [qid, a] of Object.entries(v.answers)) {
     const allowed = FIELDS_BY_QUESTION.get(qid);
     if (!allowed || !isPlainObject(a) || !sameKeys(a, ["fields", "mark"]) || !isPlainObject(a.fields)) return null;
@@ -56,7 +59,7 @@ export function parseConversationDraft(raw: string): ConversationDraft | null {
       if (!allowed.has(fid) || typeof fv !== "string") return null;
       fields[fid] = fv;
     }
-    answers[qid as QuestionId] = { fields, mark: a.mark as Mark | null };
+    answers[qid as AnswerKey] = { fields, mark: a.mark as Mark | null };
   }
   return { opening: v.opening as ConversationDraft["opening"], current: v.current, answers, notes: v.notes };
 }

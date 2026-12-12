@@ -82,13 +82,19 @@ const PANEL: React.CSSProperties = { background: "#0F172A", border: "1px solid #
 const BUTTON: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: "6px", padding: "6px 10px", borderRadius: "6px", border: "1px solid #334155", background: "#1B2433", color: "#F5F7FA", fontSize: "12px", cursor: "pointer" };
 const money = (n: number | null) => (n === null ? "—" : `$${n.toLocaleString("en-US")}`);
 const when = (iso: string) => new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-const sameFigures = (a: CalculatorFigures, b: CalculatorFigures) => JSON.stringify(a) === JSON.stringify(b);
+/**
+ * Seller Workspace Part 3 (Jess GO 2026-11-30): the Considering Offer is private to the open calculator. It is never
+ * part of a saved calculation -- the note's "Test purchase price" line is always blank -- so it never makes figures
+ * "unsaved", and Load never puts one on screen, even from an older note that still holds one (that note is left as is).
+ */
+const shareable = (f: CalculatorFigures): CalculatorFigures => ({ ...f, testPriceInput: "" });
+const sameFigures = (a: CalculatorFigures, b: CalculatorFigures) => JSON.stringify(shareable(a)) === JSON.stringify(shareable(b));
 /** The calculator figures a saved calculation holds (what Load puts on screen). */
 function figuresOf(c: DealCalculation): CalculatorFigures {
   return {
     arvInput: c.arvInput === null ? "" : String(c.arvInput),
     repairsQuickInput: c.repairsQuick === null ? "" : String(c.repairsQuick),
-    testPriceInput: c.testPrice === null ? "" : String(c.testPrice),
+    testPriceInput: "",
     assignmentMode: c.assignmentMode,
     manualAmountInput: c.manualAmount === null ? "" : String(c.manualAmount),
     repairsMode: "quick",
@@ -257,13 +263,12 @@ function EnabledPanel({ contactId, opportunityId, dealName, figures, hasUnsavedW
   async function handleSave(supersedesOverride?: string | null) {
     if (!selected || sending.current) return;
     const opportunityId = selected.id; const myVisit = visit.current;
-    const submitted = figures;   // r4 P2-2: exactly the figures this save sends
+    const submitted = shareable(figures);   // r4 P2-2: exactly the figures this save sends (never the private Considering Offer)
     if (unconfirmed.current.has(opportunityId)) { setSave({ kind: "unconfirmed", checked: false }); return; }
     const arv = wholeDollars(parseAcquisitionPriceInput(figures.arvInput));
     const repairs = wholeDollars(parseNonNegativeAmountInput(figures.repairsQuickInput));
-    const test = wholeDollars(parseAcquisitionPriceInput(figures.testPriceInput));
     const manual = wholeDollars(parseNonNegativeAmountInput(figures.manualAmountInput));
-    if ([arv, repairs, test, manual].includes("invalid")) { setSave({ kind: "refused", message: "Fix the figures first: saved calculations keep whole-dollar amounts or blanks. Nothing was saved." }); return; }
+    if ([arv, repairs, manual].includes("invalid")) { setSave({ kind: "refused", message: "Fix the figures first: saved calculations keep whole-dollar amounts or blanks. Nothing was saved." }); return; }
     if (figures.repairsMode !== "quick") { setSave({ kind: "refused", message: "Itemized repairs are not saved yet. Switch Repairs to Quick number to save. Nothing was saved." }); return; }
     sending.current = true;
     try {
@@ -273,7 +278,7 @@ function EnabledPanel({ contactId, opportunityId, dealName, figures, hasUnsavedW
       if (fresh === "stale") return;
       if (!fresh) { setSave({ kind: "refused", message: "The deal could not be read, so nothing was saved." }); return; }
       const l = fresh.latest;
-      if (l && l.arvInput === arv && l.repairsQuick === repairs && l.testPrice === test && l.assignmentMode === figures.assignmentMode && l.manualAmount === manual) {
+      if (l && l.arvInput === arv && l.repairsQuick === repairs && l.testPrice === null && l.assignmentMode === figures.assignmentMode && l.manualAmount === manual) {
         setBasedOn(l.saved); setSave({ kind: "unchanged", at: l.saved }); return;   // nothing sent
       }
       let savedMs = Date.now();
@@ -281,7 +286,7 @@ function EnabledPanel({ contactId, opportunityId, dealName, figures, hasUnsavedW
       const calc: DealCalculation = {
         opportunityId, saved: new Date(savedMs).toISOString(), operator: "brad", supersedes,
         propertyIdentity: fresh.propertyIdentity,
-        arvInput: arv as number | null, repairsQuick: repairs as number | null, testPrice: test as number | null,
+        arvInput: arv as number | null, repairsQuick: repairs as number | null, testPrice: null,
         assignmentMode: figures.assignmentMode, manualAmount: manual as number | null, basis: fresh.basis,
       };
       if (validateDealCalculationAgainst(calc, { latest: l, basis: fresh.basis, propertyIdentity: fresh.propertyIdentity, nowMs: Date.now() }) === "newer_calculation_exists" && l) {
@@ -369,7 +374,7 @@ function EnabledPanel({ contactId, opportunityId, dealName, figures, hasUnsavedW
                 return (
                   <div key={c.saved} data-testid={`deal-calc-saved-item-${i}`} data-deal={c.opportunityId} style={{ fontSize: "11px", color: "#CBD5E1", display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
                     <span>{when(c.saved)}{i === 0 ? " (latest)" : ""}</span>
-                    <span>ARV {money(c.arvInput)} · Repairs {money(c.repairsQuick)} · Test price {money(c.testPrice)} · {c.assignmentMode}{c.assignmentMode === "manual" ? ` ${money(c.manualAmount)}` : ""}</span>
+                    <span>ARV {money(c.arvInput)} · Repairs {money(c.repairsQuick)} ·{c.testPrice !== null ? ` Considering Offer ${money(c.testPrice)} ·` : ""} {c.assignmentMode}{c.assignmentMode === "manual" ? ` ${money(c.manualAmount)}` : ""}</span>
                     {s?.arv ? <span data-testid={`deal-calc-stale-arv-${i}`} style={{ color: "#F59E0B" }}>approved ARV changed since</span> : null}
                     {s?.repairs ? <span data-testid={`deal-calc-stale-repairs-${i}`} style={{ color: "#F59E0B" }}>approved repairs changed since</span> : null}
                     {s?.currentOffer ? <span data-testid={`deal-calc-stale-offer-${i}`} style={{ color: "#F59E0B" }}>Current Offer changed since</span> : null}

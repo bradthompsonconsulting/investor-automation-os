@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import RefreshReadError from "../components/RefreshReadError";
 import { isLifecycleBlur } from "../lib/lifecycle-blur";
 import { useReadRecovered } from "../components/access-status";
@@ -29,17 +30,36 @@ import { computeOfferReadiness, CATEGORY_LABEL, type ReadinessResult, type Mater
 import { computeNextBestQuestion, computeQuestionQueue, computeOperatorChecklist, CATEGORY_PRIORITY, type NextBestQuestion } from "../lib/underwriting/next-best-question";
 import { FullScriptDrawer } from "../components/FullScriptDrawer";
 import { SellerCallNotesPanel } from "../components/SellerCallNotesPanel";
-import { SellerConversation, type ConversationSave } from "../components/SellerConversation";
-import { buildSavePlan, sellerConversationSaveAvailable, SellerConversationSaveCoordinator, type SaveItemId, type SentRecord } from "../lib/seller-conversation-save";
+import { SavedSalesDialog, SeeSalesButton } from "../components/SavedSalesDialog";
+import { SellerConversation, type BriefState, type ConversationNav, type ConversationSave, type FinishResume, type FinishedCall, type WorkspaceActivity } from "../components/SellerConversation";
+import { latestSellerConversationsForOpportunity } from "../lib/seller-conversation-note";
+import { createLocalUnresolvedStore } from "../lib/conversation-unresolved-store";
+import { mergeSavedCalls, dealForCallback, formatCallbackCT } from "../lib/seller-call-research-callback";
+import { isCallbackCancelled } from "../lib/callback-cancel-note";
+import { PropertyConditionPanel } from "../components/PropertyConditionPanel";
+import { OfferStrategyPanel } from "../components/OfferStrategyPanel";
+import { ContractTabPanel } from "../components/ContractTabPanel";
+import { CallLogControl } from "../components/CallLogControl";
+import { contractTab, contractWorkspaceHref, type ContractMissing } from "../lib/contract-tab";
+import { acceptAvailability, readinessGate, recordCurrentOfferDecision } from "../lib/offer-strategy";
+import ArvCompsWorkspace from "../components/ArvCompsWorkspace";
+import { buildSavePlan, buildIdentityItem, sellerConversationSaveAvailable, SellerConversationSaveCoordinator, SAVE_ITEM_LABEL, type PlanItem, type SaveItemId, type SentRecord } from "../lib/seller-conversation-save";
+import { currentActivity, type ActivityId } from "../lib/seller-workspace-activity";
+import { sellerPriceHistory, latestSellerPriceEntry, currentSellerPrice, earlierSellerPrices } from "../lib/seller-price";
 import { createSellerConversationSaveClient } from "../lib/seller-conversation-save-client";
-import type { ConversationDraft } from "../lib/seller-conversation";
+import type { ConversationDraft, QuestionId } from "../lib/seller-conversation";
 import { onRecordFor, recommendedQuestion, type OnRecordInput } from "../lib/seller-conversation";
 import { OCCUPANCY_STATUS_ID, OCCUPANCY_OPTIONS } from "../lib/ghl";
 import { useRailClearance } from "../lib/rail-clearance";
 import { SellerCallVoiceControls } from "../components/SellerCallVoiceControls";
 import { buildDealBarCells, type DealBarCell } from "../lib/seller-call-deal-bar";
+import { buildSpreadStatus, SPREAD_STATUS_COLOR, type SpreadStatus } from "../lib/deal-calculator-bar";
 import { buildOfferReadinessInputs } from "../lib/seller-call-readiness-inputs";
+import { buildDealEconomicsInputsSnapshot, formatReadinessAddress } from "../lib/authoritative-offer-readiness";
+import { repairApprovalState, repairAuthorityVerdict, formatRepairApprovalNote, readSingularRepairs, type RepairApprovalState, type RepairAuthorityVerdict } from "../lib/repair-approval-ledger";
+import { fetchRepairApprovalStatus, repairApprovalAvailable } from "../lib/repair-approval-client";
 import { latestArvApprovalForOpportunity, matchingArvApprovalForOpportunity } from "../lib/arv-approval-note";
+import { readinessForNewOffer, useOfferSales } from "../lib/use-offer-sales";
 import {
   subjectAddress, handoffToPropStream, copyAddressAgain, browserHandoffEnvironment,
   PROPSTREAM_LOGIN_URL, NO_SUBJECT_ADDRESS_REASON, type HandoffResult,
@@ -53,7 +73,7 @@ import {
   type CallOutcomeKind, type OutcomeSnapshot,
 } from "../lib/seller-call-outcome";
 import {
-  CONVERSATION_OUTCOME_HEADING, CONVERSATION_OUTCOME_SUBHEADING, CONVERSATION_OUTCOME_PURPOSE, DIAL_RESULT_POINTER, GHL_CALL_LOGGING_LINE,
+  CONVERSATION_OUTCOME_HEADING, CONVERSATION_OUTCOME_SUBHEADING, CONVERSATION_OUTCOME_PURPOSE, FINISH_CALL_HEADING, FINISH_CALL_PURPOSE, FINISH_CALL_LOG_POINTER, GHL_CALL_LOGGING_LINE,
   SELLER_CALL_FOLLOW_UP_CONSEQUENCE, sellerCallPassConsequence, resolveScheduledCallback,
 } from "../lib/call-outcome-copy";
 import {
@@ -86,7 +106,7 @@ import { createOfferSaveCoordinator, classifyOfferWriteError, OfferSaveBlocked, 
 import { beginReservation, reconcileReservation, readReservationStatus, newRequestIds, RESERVATION_FAILED_MESSAGE } from "../lib/current-offer-barrier-client";
 import { AppWriteSignInRequired } from "../lib/app-write-session";
 import { nextDealStep, openStepInstruction, dealStepAt, nextGuidedStep, previousGuidedStep, reviewCursor, STEP_TITLE, type DealStepId, type DealStepState, type NextDealStep } from "../lib/deal-next-step";
-import { focusTestId } from "../lib/focus-target";
+import { focusTestId, focusPriceField } from "../lib/focus-target";
 import DealNextStepPanel, { type GuidedNav } from "../components/DealNextStepPanel";
 import { resolveRequestedDeal, requestedDealNotice } from "../lib/requested-deal";
 import "./SellerCallWorkspace.css";
@@ -244,7 +264,8 @@ import "./SellerCallWorkspace.css";
  * at, durably resume via the outcome note itself.
  */
 
-const CONTENT_MAX_WIDTH = "1200px";
+/* Captain 2026-11-30: use the extra width when the browser is maximized (was 1200px). */
+const CONTENT_MAX_WIDTH = "1680px";
 const CONFIG = getRuntimeConfig();
 
 const CV_IDS = CONFIG.customValues;
@@ -285,14 +306,20 @@ function contactName(c: ContactDetail | null): string {
   return [c.firstName, c.lastName].filter(Boolean).join(" ") || UNNAMED_CONTACT;
 }
 
+/** INV-104: the ONE address rule, shared with the server acceptance check (lib/authoritative-offer-readiness.ts). */
 function formatAddress(c: ContactDetail | null): string {
-  if (!c) return "—";
-  const cityStateZip = [c.city, [c.state, c.postalCode].filter(Boolean).join(", ")].filter(Boolean).join(", ");
-  return [c.address1, cityStateZip].filter(Boolean).join(", ") || "—";
+  return formatReadinessAddress(c);
 }
 
 function money(n: number): string {
   return n.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+}
+
+/** Repairs approval (Bones REVISE 2026-11-20): the EXACT amount -- cents shown whenever there are any -- so the Next
+ *  label, the Confirm button and the approval record name the same figure ($40,000.49, never a rounded $40,000). */
+function exactMoney(n: number): string {
+  const cents = Math.round(n * 100) % 100 !== 0;
+  return n.toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: cents ? 2 : 0, maximumFractionDigits: 2 });
 }
 
 /** `null`-safe money, for a snapshot field that may have been unavailable at the moment of the outcome. */
@@ -310,35 +337,8 @@ function moneyOrUnknown(n: number | null): string {
  * outputs half in `liveReadinessEvidenceSnapshot` below. Pure adaptation
  * only: no value here is computed, only read and reshaped.
  */
-function resolvedInputSnapshot(r: { kind: "value"; value: number; level: string } | { kind: "unresolved"; reason: string } | undefined): ResolvedInputSnapshot {
-  if (!r || r.kind !== "value") return null;
-  return { value: r.value, level: r.level };
-}
-
-function buildDealEconomicsInputsSnapshot(inputs: UnderwritingInputs | null): DealEconomicsInputsSnapshot {
-  if (!inputs) {
-    return {
-      sellingCostPct: null, closingCost: null, monthlyCarry: null, holdMonths: null, buyerProfitPct: null,
-      standardMinimum: null, profitSharePct: null, assignmentMode: "unresolved", assignmentAmount: null,
-      financingKind: "unresolved", financingLtv: null, financingRate: null, financingPoints: null,
-    };
-  }
-  return {
-    sellingCostPct: resolvedInputSnapshot(inputs.sellingCostPct),
-    closingCost: resolvedInputSnapshot(inputs.closingCost),
-    monthlyCarry: resolvedInputSnapshot(inputs.monthlyCarry),
-    holdMonths: resolvedInputSnapshot(inputs.holdMonths),
-    buyerProfitPct: resolvedInputSnapshot(inputs.buyerProfitPct),
-    standardMinimum: resolvedInputSnapshot(inputs.standardMinimum),
-    profitSharePct: resolvedInputSnapshot(inputs.profitSharePct),
-    assignmentMode: inputs.assignment.kind,
-    assignmentAmount: inputs.assignment.kind === "manual" ? inputs.assignment.amount : null,
-    financingKind: inputs.financing.kind,
-    financingLtv: inputs.financing.kind === "on" ? resolvedInputSnapshot(inputs.financing.ltv) : null,
-    financingRate: inputs.financing.kind === "on" ? resolvedInputSnapshot(inputs.financing.rate) : null,
-    financingPoints: inputs.financing.kind === "on" ? resolvedInputSnapshot(inputs.financing.points) : null,
-  };
-}
+/* INV-104: resolvedInputSnapshot and buildDealEconomicsInputsSnapshot now live, unchanged, in
+   lib/authoritative-offer-readiness.ts, shared with the server acceptance check. */
 
 const OUTCOME_LABEL: Record<CallOutcomeKind, string> = {
   accept: "Accepted",
@@ -409,8 +409,10 @@ function Notice({ tone, title, body }: { tone: "error" | "warn" | "info"; title:
   );
 }
 
-/** Renders exactly what `buildDealBarCells` returns -- no formatting decision is made here. */
-function DealBar({ cells, compact = false }: { cells: DealBarCell[]; compact?: boolean }) {
+/** Renders exactly what `buildDealBarCells` returns -- no formatting decision is made here.
+ *  B15-26: `spreadStatus` colors the Spread figure by the shared classification (never color alone: the
+ *  status text renders beside the strip). */
+function DealBar({ cells, compact = false, spreadStatus = null }: { cells: DealBarCell[]; compact?: boolean; spreadStatus?: SpreadStatus | null }) {
   /* B15-03 slice A (Captain 2026-11-03): `compact` is the thin deal strip -- same cells, labels and values
      from buildDealBarCells, smaller spacing and type. Nothing is computed or reformatted here. */
   return (
@@ -426,7 +428,10 @@ function DealBar({ cells, compact = false }: { cells: DealBarCell[]; compact?: b
           </span>
           {cell.value.kind === "value" ? (
             <span style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-              <span style={{ fontSize: compact ? "13px" : "18px", fontWeight: 700, fontFamily: "Space Grotesk, monospace", color: "#E2E8F0" }}>
+              <span
+                data-testid={cell.key === "spread" ? "deal-bar-value-spread" : undefined}
+                style={{ fontSize: compact ? "13px" : "18px", fontWeight: 700, fontFamily: "Space Grotesk, monospace",
+                  color: cell.key === "spread" && spreadStatus && spreadStatus.kind !== "neutral" ? SPREAD_STATUS_COLOR[spreadStatus.kind] : "#E2E8F0" }}>
                 {cell.value.text}
               </span>
               {/* Board 15 / Pass 1 F31: a recorded Current Offer says whether it is supported. */}
@@ -746,6 +751,12 @@ export default function SellerCallWorkspace() {
      actually holds. */
   const [propertyIdentityBusy, setPropertyIdentityBusy] = useState(false);
   const [propertyIdentityError, setPropertyIdentityError] = useState<string | null>(null);
+  /* Repairs approval Confirm (Captain GO / Jess D2, 2026-11-20). */
+  const [repairsConfirmBusy, setRepairsConfirmBusy] = useState(false);
+  const [repairsConfirmError, setRepairsConfirmError] = useState<string | null>(null);
+  /* Re-read this contact's records (the same four reads as the first load) -- after a Confirm finds the deal's repair
+     total changed, so the rep decides on the CURRENT amount. */
+  const [rereadTick, setRereadTick] = useState(0);
 
   const [transactionStructureInput, setTransactionStructureInput] = useState("");
   const [transactionStructureNone, setTransactionStructureNone] = useState(false);
@@ -782,7 +793,8 @@ export default function SellerCallWorkspace() {
      true those sections stop writing on blur/Enter (their changes join the one Save plan), and Save writes. */
   const saveEnabled = useMemo(() => sellerConversationSaveAvailable(getRuntimeConfig()), []);
   const [, setConversationSaveTick] = useState(0);
-  const conversationSaves = useMemo(() => new SellerConversationSaveCoordinator(() => setConversationSaveTick((n) => n + 1)), []);
+  /* B15-30 / INV-140 (Bones REVISE): unresolved call-note saves are kept in this browser across leaving and reopening. */
+  const conversationSaves = useMemo(() => new SellerConversationSaveCoordinator(() => setConversationSaveTick((n) => n + 1), createLocalUnresolvedStore(CONFIG.locationId)), []);
   const conversationSaveClient = useMemo(() => createSellerConversationSaveClient(), []);
   /** The contact this page is showing now; a confirmed save for another contact never touches this page's notes. */
   const contactIdRef = useRef(contactId);
@@ -854,7 +866,7 @@ export default function SellerCallWorkspace() {
       });
     return () => { cancelled = true; };
     // Board 15 cleanup: re-read (never remount) when read sign-in returns after a lapse.
-  }, [contactId, readRecovered]);
+  }, [contactId, readRecovered, rereadTick]);
 
   const loading = fetchError === null && (contact === null || opps === null || policyValues === null || notes === null);
 
@@ -879,8 +891,25 @@ export default function SellerCallWorkspace() {
     contact?.id === contactId ? contact.customFields : null,
     { precise: CONFIG.fields.callbackDatetimePrecise, date: CONFIG.fields.callbackDatetime });
   const passCallbackKnown = passCallback !== "unknown";
+  /* B15-30 / INV-140: the contact's scheduled callback instant (string, so memos stay stable). */
+  const contactCallbackIso: string | null = passCallback !== "unknown" && passCallback ? passCallback.iso : null;
 
   const candidates: SelectedOpportunity[] = useMemo(() => opportunityCandidates(opps), [opps]);
+  /* B15-30 / INV-140: per-deal latest outcomes for the chooser, from the contact's notes (read-only), and the ONE deal the
+     scheduled callback is for (null when none or ambiguous: the rep chooses). Arriving from a callback
+     (`?resume=callback`) with exactly one such deal opens it; nothing else is ever chosen for the rep. */
+  const chooserOutcomes = useMemo(() => {
+    if (!notes || candidates.length < 2) return null;
+    return new Map(candidates.map((c) => {
+      const o = latestOutcomeNoteForOpportunity(notes, c.id);
+      return [c.id, o ? { kind: o.kind, at: o.at, followUpAt: o.followUpAt } : null] as const;
+    }));
+  }, [notes, candidates]);
+  const chooserCallbackDeal = useMemo(() => (chooserOutcomes ? dealForCallback(chooserOutcomes, contactCallbackIso) : null), [chooserOutcomes, contactCallbackIso]);
+  const resumeFromCallback = searchParams.get("resume") === "callback";
+  useEffect(() => {
+    if (resumeFromCallback && chosenId === null && dealParam === null && chooserCallbackDeal) setChosenId(chooserCallbackDeal);
+  }, [resumeFromCallback, chosenId, dealParam, chooserCallbackDeal]);
   /* B15-30 R1: a deal named by the link (the guided return from Underwriting) is opened exactly, or the rep is told it
      is unavailable and chooses (lib/requested-deal.ts); nothing named keeps selectOpportunity's single-deal rule.
      "Loaded" means loaded for THIS contact: until then the page may still hold the previous contact's deals. */
@@ -889,6 +918,26 @@ export default function SellerCallWorkspace() {
     [candidates, chosenId, dealParam, loadCompleteFor, contactId],
   );
   const selected: SelectedOpportunity | null = requestedDeal.selected;
+  /* Bones R3 ACCEPT: where the Underwriting approval path is active, this deal's authority -- read through the SAME
+     server reader Underwriting shows (repair-approval-status) -- feeds the shared repairs rule, so an unresolved save
+     takes precedence and a raw evidence note never approves on its own. One GET per deal shown (and after a Confirm);
+     until it answers the deal's repairs state is not known (never approved). Inactive (Production): the rule as before. */
+  const authorityActive = repairApprovalAvailable();
+  const [repairAuthority, setRepairAuthority] = useState<{ deal: string; verdict: RepairAuthorityVerdict } | null>(null);
+  const [repairAuthorityRead, setRepairAuthorityRead] = useState(0);
+  useEffect(() => {
+    if (!authorityActive || !selected) return;
+    let live = true;
+    const deal = selected.id;
+    void fetchRepairApprovalStatus(deal).then((s) => { if (live) setRepairAuthority({ deal, verdict: repairAuthorityVerdict(s.kind === "unavailable" ? null : s) }); });
+    return () => { live = false; };
+  }, [authorityActive, selected?.id, repairAuthorityRead]);
+  const authorityForSelected: RepairAuthorityVerdict | null = !authorityActive ? { kind: "inactive" }
+    : selected && repairAuthority && repairAuthority.deal === selected.id ? repairAuthority.verdict : null;
+  /* INV-141: the approval read is still loading, or failed. That is UNKNOWN, never a changed repairs figure: it cancels no
+     recorded readiness decision, and no decision counts until it is known. A known conflict ("unverified") or an unresolved
+     Underwriting save is not unknown. */
+  const repairApprovalUnknown: "loading" | "failed" | null = authorityForSelected === null ? "loading" : authorityForSelected.kind === "unreadable" ? "failed" : null;
   const dealNotice = requestedDealNotice(requestedDeal.requested);
 
   const pipeline = useMemo(() => {
@@ -896,14 +945,14 @@ export default function SellerCallWorkspace() {
       return { result: null as UnderwritingResult | null, facts: null as DealFacts | null,
                assignment: null as AssignmentResolution | null, inputs: null as UnderwritingInputs | null,
                issues: [] as PolicyParseIssue[], computeError: null as { field: string | null; message: string } | null,
-               repairsSourceIsApprovalGated: false };
+               repairsSourceIsApprovalGated: false, repairApproval: null as RepairApprovalState | null };
     }
     const opp = opps.find((o) => o.id === selected.id);
     if (!opp) {
       return { result: null, facts: null as DealFacts | null,
                assignment: null as AssignmentResolution | null, inputs: null as UnderwritingInputs | null, issues: [],
                computeError: null as { field: string | null; message: string } | null,
-               repairsSourceIsApprovalGated: false };
+               repairsSourceIsApprovalGated: false, repairApproval: null as RepairApprovalState | null };
     }
     try {
       const { policy, issues } = parsePolicy(policyValues, CV_IDS);
@@ -912,6 +961,13 @@ export default function SellerCallWorkspace() {
       const overrides = parseDealOverrides(opp.customFields);
       const facts = resolveDealFacts(oppValues, seeds);
       const inputs = resolveInputs(facts, overrides, policy);
+      /* Repairs approval (Jess ruling + Captain GO, 2026-11-20) -- lib/repair-approval-ledger.ts, the ONE rule shared with
+         B15-05's server readiness check. Since INV-70 (07fab6d4) Underwriting's Approve writes the total to the deal's
+         Opportunity -- the field a direct GHL edit also changes -- so the amount alone proves nothing: a deal total is
+         approved only by the latest approval evidence for THIS deal with THIS amount ($0 included); with no deal total,
+         the legacy Contact seed stays approved (no writer since INV-70); blank is unknown (which also ends B15-14 R1,
+         approved:true with no amount). The name is kept: the deal bar's use of it is pinned (B15-22 S5).
+         SUPERSEDED reasoning, kept for the record: */
       // Jess Gate, 2026-09-05: `facts.repairs` (seed-then-supersede, PB-D55)
       // resolves from the Opportunity side when present, the Contact-side
       // `estimated_repairs` seed otherwise. Only the Contact-side seed is
@@ -923,22 +979,29 @@ export default function SellerCallWorkspace() {
       // `facts.repairs` itself is what lets this tell the two sources
       // apart: if the Opportunity side is absent, any non-null resolved
       // value necessarily came from the approval-gated Contact seed.
-      const repairsSourceIsApprovalGated = oppValues.repairs.kind !== "value";
+      const repairApproval: RepairApprovalState | null = authorityForSelected === null ? null : repairApprovalState({
+        opportunityId: opp.id, contactId: contact.id,
+        oppRepairs: oppValues.repairs.kind === "value" ? oppValues.repairs.value : null,
+        seedRepairs: seeds.repairs,
+        notes: notes ?? [],
+        authority: authorityForSelected,
+      });
+      const repairsSourceIsApprovalGated = repairApproval !== null && repairApproval.kind === "approved";
       // Jess Gate correction, 2026-09-08 -- `inputs` (the resolved
       // UnderwritingInputs, previously local to this closure) is now
       // returned too: `liveReadinessEvidenceSnapshot` below needs the
       // RAW policy assumption inputs, not only board8's computed outputs,
       // to bind an Offer Readiness decision to inputs as well as outputs.
-      return { result: computeUnderwriting(inputs), facts, assignment: inputs.assignment, inputs, issues, computeError: null, repairsSourceIsApprovalGated };
+      return { result: computeUnderwriting(inputs), facts, assignment: inputs.assignment, inputs, issues, computeError: null, repairsSourceIsApprovalGated, repairApproval };
     } catch (e: any) {
       return {
         result: null, facts: null as DealFacts | null,
         assignment: null as AssignmentResolution | null, inputs: null as UnderwritingInputs | null, issues: [],
         computeError: { field: null, message: e?.message ?? "A configured value could not be interpreted." },
-        repairsSourceIsApprovalGated: false,
+        repairsSourceIsApprovalGated: false, repairApproval: null as RepairApprovalState | null,
       };
     }
-  }, [contact, opps, policyValues, selected]);
+  }, [contact, opps, policyValues, selected, notes, authorityForSelected]);
 
   /* INV-70 / B9-07A Phase 2 correction round 3 -- the LIVE value of
      opportunity.current_offer for the SELECTED deal, read from the exact
@@ -989,6 +1052,24 @@ export default function SellerCallWorkspace() {
     [board8, currentOffer],
   );
 
+  /* B15-26 (INV-134): the Deal Calculator's spread classifier, unchanged, at
+     the Current Offer. The active mode's required spread is the engine's own
+     resolved figures.assignmentSpread and its mode the resolved assignment --
+     read, never recomputed. No repair-completeness flag exists on this page. */
+  const spreadStatus: SpreadStatus = useMemo(
+    () => buildSpreadStatus(
+      board8,
+      expectedSpread,
+      pipeline.result && pipeline.result.status === "resolved" && pipeline.assignment && pipeline.assignment.kind !== "unresolved"
+        ? { mode: pipeline.assignment.kind, requiredSpread: pipeline.result.figures.assignmentSpread }
+        : null,
+      null,
+      null,
+      "current_offer",
+    ),
+    [board8, expectedSpread, pipeline.result, pipeline.assignment],
+  );
+
   /* B8-08 / INV-51. Classifies Current Offer against board8's OWN
      `maxSupportedOffer` -- never a second Max calculation. `null` before
      an opportunity resolves, matching every other board8-derived useMemo
@@ -1013,6 +1094,7 @@ export default function SellerCallWorkspace() {
      an acknowledgement or a dismissal made for one Current Offer value
      must never silently carry forward onto a different one typed next. */
   function handleCurrentOfferChange(raw: string) {
+    setOfferRecordMsg(null);
     setCurrentOfferInput(raw);
     setOverrideAcknowledged(false);
     setOverrideReasonDraft("");
@@ -1040,9 +1122,45 @@ export default function SellerCallWorkspace() {
     const agreementAlreadyReached = latestOutcome?.kind === "accept";
     const decision = currentOfferWriteGate({ value: currentOffer, agreementAlreadyReached });
     if (decision.kind === "blocked") return;
+    /* Part 3, C-D3: the Current Offer save itself requires OFFER READY, decided NOW (readiness as it is at this save).
+       Refused: nothing is sent, the typed figure stays, and the reason names what needs attention. */
+    if (offerAlreadyRecorded(decision.value)) return;
+    const ready = recordCurrentOfferDecision(String(decision.value), newOfferReadiness);
+    if (ready.kind === "refused") { setOfferRecordMsg({ deal: screen.opportunity.id, text: ready.message, reason: ready.reason }); return; }
     /* Queued behind any save of this deal still in flight; the coordinator
        de-dupes and decides what is recorded. */
     offerSaves.requestSave(screen.opportunity.id, decision.value);
+  }
+
+  /* Part 3 (Captain 2026-11-29): the combined Offer Strategy screen's deliberate "Record as Current Offer". The private
+     Considering Offer is decided AT THIS CLICK (C-D3: OFFER READY re-checked now) and, only when allowed, goes through the
+     SAME Current Offer path as the negotiation field (write gate, then the save coordinator and its barrier). A refusal
+     keeps what was typed and says what needs attention. */
+  const [consideringByDeal, setConsideringByDeal] = useState<Record<string, string>>({});
+  /* `reason` lets a "not Offer Ready" refusal disappear once the deal IS Offer Ready (it is about readiness, not the figure). */
+  const [offerRecordMsg, setOfferRecordMsg] = useState<{ deal: string; text: string; reason: "invalid" | "not_ready" | "blocked" } | null>(null);
+  /* The Current Offer last CONFIRMED per deal on this visit (the coordinator's own "recorded"), shown apart from any figure
+     still saving, failed or unresolved. */
+  const [confirmedOfferByDeal, setConfirmedOfferByDeal] = useState<Record<string, number>>({});
+  /* B15-05 / INV-104: a Current Offer save that GHL confirmed for a deal AFTER the deal list on screen was read (`list` is
+     that read). It stands in for the list's older value in the agreement check only until the list is read again. */
+  const [offerSavedSinceRead, setOfferSavedSinceRead] = useState<Record<string, { amount: number; list: typeof opps }>>({});
+  const lastOfferStatus = useRef<{ deal: string | null; status: string | null }>({ deal: null, status: null });
+  /* A figure already recorded (or being saved) for this deal is not sent again by a page-level click. */
+  function offerAlreadyRecorded(value: number): boolean {
+    const st = offerSaves.statusFor(dealBarOppId, value);
+    return st === "recorded" || st === "saving";
+  }
+  function recordConsideringOffer(raw?: string) {
+    if (!(screen.state === "resolved" || screen.state === "unresolved")) return;
+    const deal = screen.opportunity.id;
+    const decided = recordCurrentOfferDecision(raw ?? consideringByDeal[deal] ?? "", newOfferReadiness);
+    if (decided.kind === "refused") { setOfferRecordMsg({ deal, text: decided.message, reason: decided.reason }); return; }
+    const gate = currentOfferWriteGate({ value: decided.value, agreementAlreadyReached: latestOutcome?.kind === "accept" });
+    if (gate.kind === "blocked") { setOfferRecordMsg({ deal, text: "Not recorded: the Current Offer cannot change now (an agreement is already recorded for this deal).", reason: "blocked" }); return; }
+    handleCurrentOfferChange(String(gate.value));
+    if (offerAlreadyRecorded(gate.value)) return;
+    offerSaves.requestSave(deal, gate.value);
   }
 
   function handleKeepNegotiating() {
@@ -1173,6 +1291,52 @@ export default function SellerCallWorkspace() {
       setPropertyIdentityError(e?.message ?? "Couldn't record this confirmation -- it is not yet in effect. Try again.");
     } finally {
       setPropertyIdentityBusy(false);
+    }
+  }
+
+  /* Repairs approval -- one deliberate click confirms the repair total SHOWN for the selected deal (Jess D2, Captain GO
+     2026-11-20). It approves repairs only: no amount is typed, the Opportunity is not written, nothing else in the offer
+     changes. A stale deal or amount is refused before anything is written (the deal is read fresh first; the server's
+     note guard re-checks the same, D4) and the page re-reads so the rep sees the CURRENT amount. Approval shows only
+     after the note is saved: it is derived from the notes, and the note joins them only when the write succeeded. */
+  async function handleConfirmRepairsTotal() {
+    const forContact = contactId;
+    const forDeal = dealBarOppId;
+    const contactShown = () => contactIdRef.current === forContact;
+    const dealShown = () => contactShown() && dealIdRef.current === forDeal;
+    const setNotes = onlyWhile(contactShown, pageSetters.setNotes);
+    const setRepairsConfirmError = onlyWhile(dealShown, pageSetters.setRepairsConfirmError);
+    if (!(screen.state === "resolved" || screen.state === "unresolved")) return;
+    const shown = pipeline.repairApproval;
+    if (!shown || shown.kind !== "unconfirmed" || screen.opportunity.id !== forDeal) return;
+    const opportunityId = screen.opportunity.id;
+    const amount = shown.amount;
+    setRepairsConfirmError(null);
+    setRepairsConfirmBusy(true);
+    try {
+      const fresh = await ghl.opportunities.get(opportunityId);
+      const o = fresh?.opportunity ?? fresh;
+      if (!o || o.id !== opportunityId || o.contactId !== forContact) {
+        setRepairsConfirmError("This deal could not be read back as this seller's deal, so nothing was confirmed. Reload and try again.");
+        return;
+      }
+      const now = readSingularRepairs(o.customFields, CONFIG.opportunityFacts.repairs);
+      if (now.kind !== "value" || now.value !== amount) {
+        setRepairsConfirmError(now.kind === "value"
+          ? `Nothing was confirmed: this deal's repair total is now ${exactMoney(now.value)}, not ${exactMoney(amount)}. Review the current amount below, then confirm it.`
+          : `Nothing was confirmed: this deal's repair total ${now.kind === "blank" ? "is now blank" : "could not be read"}. Review it, then decide again.`);
+        if (contactShown()) setRereadTick((t) => t + 1);
+        return;
+      }
+      const at = new Date().toISOString();
+      const note = formatRepairApprovalNote({ opportunityId, amount, kind: "confirmed_existing", at, operator: null });
+      await ghl.notes.create(forContact, note);
+      setNotes((prev) => [...(prev ?? []), { id: `local-${Date.now()}`, body: note, dateAdded: at }]);
+    } catch (e: any) {
+      setRepairsConfirmError(`Couldn't record this confirmation -- it is not in effect. ${e?.message ?? ""} The current amount is re-read below.`.replace(/\s+/g, " ").trim());
+      if (contactShown()) setRereadTick((t) => t + 1);
+    } finally {
+      setRepairsConfirmBusy(false);
     }
   }
 
@@ -1590,13 +1754,16 @@ export default function SellerCallWorkspace() {
     if (!readinessHumanActionRecord) return null;
     return isReadinessDecisionCurrent(readinessHumanActionRecord, {
       snapshot: liveReadinessEvidenceSnapshot,
+      /* INV-141: while the approval is unknown, only its status is left out of the comparison. The amount, and every other fact, still counts. */
+      ...(repairApprovalUnknown ? { snapshot: { ...liveReadinessEvidenceSnapshot,
+        repairsCondition: { ...liveReadinessEvidenceSnapshot.repairsCondition, approved: readinessHumanActionRecord.snapshot.repairsCondition.approved } } } : {}),
       newestPropertyIdentityNoteAt: newestPropertyIdentityNote?.at ?? null,
       newestTransactionAssumptionsNoteAt: transactionAssumptionsLatest?.at ?? null,
       newestSellerPricePositionNoteAt: sellerPricePositionRecord?.at ?? null,
       newestArvApprovalNoteAt: latestArvLedgerEntry?.approvedAt ?? null,
       durablyInvalidated: readinessDecisionInvalidatedDurably,
     });
-  }, [readinessHumanActionRecord, liveReadinessEvidenceSnapshot, newestPropertyIdentityNote, transactionAssumptionsLatest, sellerPricePositionRecord, latestArvLedgerEntry, readinessDecisionInvalidatedDurably]);
+  }, [readinessHumanActionRecord, liveReadinessEvidenceSnapshot, repairApprovalUnknown, newestPropertyIdentityNote, transactionAssumptionsLatest, sellerPricePositionRecord, latestArvLedgerEntry, readinessDecisionInvalidatedDurably]);
 
   /* Jess Gate correction, 2026-09-08 -- the latest LEGACY v1 decision (no
      evidence snapshot at all), for DISPLAY ONLY. Never feeds
@@ -1790,13 +1957,13 @@ export default function SellerCallWorkspace() {
         setInvalidationWriteError(null);
       })
       .catch((e: any) => {
+        /* INV-141: only a FAILED save releases the guard (so it can retry). After a successful one the saved note takes over;
+           releasing it here would allow a second note before that note is on the page. */
+        if (invalidationWriteBusyRef.current === readinessHumanActionRecord.at) invalidationWriteBusyRef.current = null;
         if (!mountedRef.current) return;
         setInvalidationWriteError(
           e?.message ?? "Couldn't durably record this staleness. It is still treated as not-authorizing right now, and will keep retrying while this session stays open -- but if you reload before it succeeds, a future load could miss it. Reload to retry immediately.",
         );
-      })
-      .finally(() => {
-        if (invalidationWriteBusyRef.current === readinessHumanActionRecord.at) invalidationWriteBusyRef.current = null;
       });
   }, [readinessHumanActionRecord, readinessDecisionCurrency, readinessDecisionInvalidatedDurably, observedStaleForAt, screen, contactId]);
 
@@ -1824,25 +1991,36 @@ export default function SellerCallWorkspace() {
       propertyIdentityConfirmed: propertyIdentityConfirmation !== null,
       transactionAssumptionsRecorded: transactionAssumptionsRecord !== null,
       sellerPricePositionRecorded: sellerPricePositionRecord !== null,
-      humanAction: readinessHumanAction,
+      humanAction: repairApprovalUnknown ? { kind: "none" } : readinessHumanAction,   // INV-141: unknown repairs never authorize
     }));
   }, [
     board8, screen, pipeline.repairsSourceIsApprovalGated, matchedArvApproval,
-    propertyIdentityConfirmation, transactionAssumptionsRecord, sellerPricePositionRecord, readinessHumanAction,
+    propertyIdentityConfirmation, transactionAssumptionsRecord, sellerPricePositionRecord, readinessHumanAction, repairApprovalUnknown,
   ]);
 
   /* PR #126: the deal on screen, for the Current Offer label. */
   const dealBarOppId = screen.state === "resolved" || screen.state === "unresolved" ? screen.opportunity.id : null;
+  /* INV-131 (Captain GO 2026-12-03): a NEW offer also needs verified saved sales matching this deal's ARV approval. Kept
+     apart from `readiness` and its evidence snapshot, so a failed read never invalidates a recorded decision. */
+  const offerSales = useOfferSales({ opportunityId: dealBarOppId, notes, approval: matchedArvApproval, tick: rereadTick });
+  const newOfferReadiness = useMemo(() => readinessForNewOffer(readiness, offerSales.reason), [readiness, offerSales.reason]);
+  /* The guided next step stays the offer review (the reason and recovery are there); it just never says "Offer Ready" meanwhile. */
+  const guidedReadiness = useMemo(() => (readiness && offerSales.reason !== null ? { ...readiness, effectiveStatus: "NOT_READY" as const } : readiness), [readiness, offerSales.reason]);
   /* B15-27b -- the deal shown now (late results check it), and the shown
      deal's own timestamp recovery: null for every other deal. */
   const dealIdRef = useRef(dealBarOppId);
   dealIdRef.current = dealBarOppId;
+  /* INV-149: the saved comparable sales, open over the call for ONE deal. Another deal on screen closes them. */
+  const [salesOpen, setSalesOpen] = useState<{ deal: string; from: HTMLElement } | null>(null);
+  useEffect(() => { setSalesOpen(null); }, [dealBarOppId]);
+  const seeSales = (testid: string) => (dealBarOppId === null ? null
+    : <SeeSalesButton testid={testid} onOpen={(from) => setSalesOpen({ deal: dealBarOppId, from })} />);
   const timestampRecovery = dealBarOppId !== null ? recoveryByDeal[dealKeyOf(contactId, dealBarOppId)] ?? null : null;
   /* B15-27b P4 -- the page's own setters, for the handlers' contact/deal-bound copies. */
   const pageSetters = {
     setNotes, setNegotiationOverride, setWarningDismissed, setOverrideActionError, setPropertyIdentityError,
     setReadinessDecisionReasonInput, setReadinessDecisionError, setContractChecklistError, setInvalidationWriteError,
-    setOutcomeActionError, setShowOutcomeForm, setFollowUpAtInput, setPassReasonInput,
+    setOutcomeActionError, setShowOutcomeForm, setFollowUpAtInput, setPassReasonInput, setRepairsConfirmError,
   };
 
   /* PR #126 stacked server PR: on every load and deal change, ask the durable
@@ -1860,7 +2038,9 @@ export default function SellerCallWorkspace() {
     setCheckingOffer(true);
     try {
       const v = await reconcileReservation(opp);
-      if (v.state === "clear") offerSaves.clearUnresolved(opp);
+      if (v.state === "clear") {
+        offerSaves.clearUnresolved(opp);
+      }
       else offerSaves.markUnresolved(opp, v.message);
     } catch (e) {
       offerSaves.markUnresolved(opp, e instanceof AppWriteSignInRequired
@@ -1869,11 +2049,43 @@ export default function SellerCallWorkspace() {
     } finally { setCheckingOffer(false); }
   }
 
+  /* B8-10 / INV-53 — the most recent bounded call outcome for THIS
+     opportunity, read back through seller-call-outcome.ts's strict
+     parser from the SAME notes already fetched for the ARV ledger above.
+     Scoped to `screen.opportunity.id` for the same PB-D55 reason
+     `latestArvLedgerEntry` is. */
+  const latestOutcome = useMemo(() => {
+    if (!notes || !(screen.state === "resolved" || screen.state === "unresolved")) return null;
+    return latestOutcomeNoteForOpportunity(notes, screen.opportunity.id);
+  }, [notes, screen]);
+
+  /* B15-30 / INV-140 (resume): this deal's latest SAVED conversation note, read back from the SAME notes (the existing
+     strict parser; opportunity-scoped, so another deal's call notes never show here). */
+  const savedCall = useMemo(() => {
+    if (!notes || !(screen.state === "resolved" || screen.state === "unresolved")) return null;
+    /* Captain walkthrough 2026-12-02: ALL of this deal's saved calls, newest non-blank answer per field, so a later call
+       never blanks out what an earlier one recorded. */
+    return mergeSavedCalls(latestSellerConversationsForOpportunity(notes, screen.opportunity.id).values());
+  }, [notes, screen]);
+
+  /* Captain 2026-11-25 -- ONE "Seller price" for the Price question, the deal header and the negotiation view: the
+     latest entry across the existing Seller price position notes, Seller Position ledger notes and the latest outcome
+     snapshot (lib/seller-price.ts, which records the trace). Offer Readiness still reads only the Seller price position
+     note (unchanged). Brad's Current Offer is a separate record. */
+  const sellerPriceHist = useMemo(() => {
+    if (!notes || !(screen.state === "resolved" || screen.state === "unresolved")) return [];
+    return sellerPriceHistory(notes, screen.opportunity.id, latestOutcome ? { at: latestOutcome.at, sellerPosition: latestOutcome.snapshot.sellerPosition } : null);
+  }, [notes, screen, latestOutcome]);
+  const sellerPriceLatest = useMemo(() => latestSellerPriceEntry(sellerPriceHist), [sellerPriceHist]);
+  const sellerPriceNow: number | null = useMemo(() => currentSellerPrice(sellerPriceHist), [sellerPriceHist]);
+
   const dealBarCells = useMemo(
     () => buildDealBarCells({
       arv: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.arv : null,
       repairs: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.repairs : null,
-      sellerPosition,
+      /* Captain walkthrough 2026-11-30: the header shows the CONFIRMED Seller price (the latest saved entry), never the
+         figure typed in a counter box -- a refused or unsaved counter leaves it at the last successful amount. */
+      sellerPosition: sellerPriceNow,
       currentOffer,
       /* PR #126 re-review: recorded only when the typed amount IS the
          verified one and nothing for this deal is pending or failed. */
@@ -1885,7 +2097,7 @@ export default function SellerCallWorkspace() {
       arvApproval: matchedArvApproval ? "approved" : latestArvLedgerEntry ? "ledger_mismatch" : "unverified",
       repairsApproval: pipeline.repairsSourceIsApprovalGated ? "approved" : "unverified",
     }),
-    [screen, sellerPosition, currentOffer, offerSaves, offerSaveVersion, dealBarOppId, board8, expectedSpread, matchedArvApproval, latestArvLedgerEntry, pipeline.repairsSourceIsApprovalGated],
+    [screen, sellerPriceNow, currentOffer, offerSaves, offerSaveVersion, dealBarOppId, board8, expectedSpread, matchedArvApproval, latestArvLedgerEntry, pipeline.repairsSourceIsApprovalGated],
   );
 
   const hasKnownFacts = (screen.state === "resolved" || screen.state === "unresolved")
@@ -1901,56 +2113,101 @@ export default function SellerCallWorkspace() {
      is guaranteed non-null here: `readiness` above is only ever set from
      a non-null `board8` (see the readiness useMemo). */
   const nextBestQuestion: NextBestQuestion | null = useMemo(() => {
-    if (!readiness || !board8) return null;
+    if (!newOfferReadiness || !board8) return null;
     const known = {
       arv: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.arv : null,
       repairs: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.repairs : null,
       askingPrice: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.askingPrice : null,
     };
-    return computeNextBestQuestion(readiness, known, board8);
-  }, [readiness, board8, screen]);
+    return computeNextBestQuestion(newOfferReadiness, known, board8);
+  }, [newOfferReadiness, board8, screen]);
 
   /* B8-12 / INV-55 — "Other Useful Questions": everything else still open,
      same priority order, same inputs as nextBestQuestion above (never a
      second readiness/economics read) — just the rest of the same queue. */
   const otherUsefulQuestions = useMemo(() => {
-    if (!readiness || !board8) return [];
+    if (!newOfferReadiness || !board8) return [];
     const known = {
       arv: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.arv : null,
       repairs: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.repairs : null,
       askingPrice: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.askingPrice : null,
     };
-    return computeQuestionQueue(readiness, known, board8).slice(1);
-  }, [readiness, board8, screen]);
+    return computeQuestionQueue(newOfferReadiness, known, board8).slice(1);
+  }, [newOfferReadiness, board8, screen]);
 
   /* Board 15 / Pass 1 F34 (INV-103) — ARV and deal-economics items (incl.
      assignment mode) are Brad's underwriting work, not questions for the
      seller. Same engine, same inputs; shown apart from the seller card. */
   const operatorChecklist = useMemo(() => {
-    if (!readiness || !board8) return [];
+    if (!newOfferReadiness || !board8) return [];
     const known = {
       arv: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.arv : null,
       repairs: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.repairs : null,
       askingPrice: screen.state === "resolved" || screen.state === "unresolved" ? screen.known.askingPrice : null,
     };
-    return computeOperatorChecklist(readiness, known, board8);
-  }, [readiness, board8, screen]);
+    return computeOperatorChecklist(newOfferReadiness, known, board8);
+  }, [newOfferReadiness, board8, screen]);
 
   const [fullScriptOpen, setFullScriptOpen] = useState(false);
   // B15-06: the read-only Notes history panel, beside the workspace with the script. Starts closed.
   const [notesOpen, setNotesOpen] = useState(false);
+  const notesHistoryFromDrawer = useRef(false);
+  /* Captain 2026-11-30: Call Notes beside the work (wide) or a drawer the Notes button opens (narrow), as the conversation reports. */
+  const [callNotesBeside, setCallNotesBeside] = useState(true);
+  const [callNotesOpen, setCallNotesOpen] = useState(false);
+  /* INV-151: while the callback brief is open, its Continue conversation is the one prominent next action. On any resumed
+     call the "last discussed" line is inside the brief's Previous conversation, so the opening screen says each fact once. */
+  const [briefState, setBriefState] = useState<BriefState>("none");
+  /* Where Deal tools sits: the conversation's slot below the work (null until it renders). */
+  const [dealToolsSlot, setDealToolsSlot] = useState<HTMLDivElement | null>(null);
+  const onNotesLayout = useCallback((beside: boolean) => { setCallNotesBeside(beside); if (beside) setCallNotesOpen(false); }, []);
+  /* One click from the sticky header to the EXISTING Deal tools section: opened if collapsed, its top brought to just below
+     the sticky bar. Navigation only -- nothing is saved; Previous returns to where the operator was. */
+  function goToDealTools() {
+    const details = document.querySelector<HTMLDetailsElement>('[data-testid="seller-call-deal-tools"]');
+    if (!details) return;
+    conversationNav.current?.pushScroll("deal-tools");
+    details.open = true;
+    requestAnimationFrame(() => {
+      details.scrollIntoView({ block: "start" });
+      let n: HTMLElement | null = details.parentElement;
+      while (n && !((getComputedStyle(n).overflowY === "auto" || getComputedStyle(n).overflowY === "scroll") && n.scrollHeight > n.clientHeight)) n = n.parentElement;
+      const scroller = n ?? (document.scrollingElement as HTMLElement | null);
+      // Measured, not assumed: bring the section's top to 8 px below the sticky bar's bottom edge.
+      const barBottom = stickyBarEl ? stickyBarEl.getBoundingClientRect().bottom : 0;
+      if (scroller) scroller.scrollTop += details.getBoundingClientRect().top - barBottom - 8;
+      details.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
+    });
+  }
   const notesToggleRef = useRef<HTMLButtonElement | null>(null);
+  function openCallNotes() {
+    setCallNotesOpen(true);
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-testid="sc-notes-history"]')?.focus());
+  }
+  function openDrawerHistory() {
+    notesHistoryFromDrawer.current = true;
+    setCallNotesOpen(false);
+    setNotesOpen(true);
+  }
+  function closeNotesHistory() {
+    const fromDrawer = notesHistoryFromDrawer.current;
+    notesHistoryFromDrawer.current = false;
+    setNotesOpen(false);
+    if (fromDrawer) setCallNotesOpen(true);
+    requestAnimationFrame(() => {
+      const opener = fromDrawer ? document.querySelector<HTMLElement>('[data-testid="sc-notes-history"]') : null;
+      (opener ?? notesToggleRef.current)?.focus();
+    });
+  }
+  /* Captain walkthrough 2026-11-30: the ONE place the initial Seller price is entered is the conversation's Price
+     expectations question (Call Notes edits the same draft). Other places show the confirmed figure and lead there. */
+  function goToPriceQuestion() {
+    conversationNav.current?.pushScroll();
+    document.querySelector<HTMLElement>('[data-testid="sc-nav-price"]')?.click();
+    requestAnimationFrame(() => focusPriceField());
+  }
   const notesReady = loadCompleteFor === contactId && contact?.id === contactId && notes !== null;
 
-  /* B8-10 / INV-53 — the most recent bounded call outcome for THIS
-     opportunity, read back through seller-call-outcome.ts's strict
-     parser from the SAME notes already fetched for the ARV ledger above.
-     Scoped to `screen.opportunity.id` for the same PB-D55 reason
-     `latestArvLedgerEntry` is. */
-  const latestOutcome = useMemo(() => {
-    if (!notes || !(screen.state === "resolved" || screen.state === "unresolved")) return null;
-    return latestOutcomeNoteForOpportunity(notes, screen.opportunity.id);
-  }, [notes, screen]);
 
   /* B15-03 / INV-103 (Rev 6 slices 1-2) -- what the guided conversation shows
      as already on record. READ-ONLY: every value is one this page has already
@@ -1971,15 +2228,19 @@ export default function SellerCallWorkspace() {
       identityConfirmedAt: propertyIdentityConfirmation?.at ?? null,
       occupancy,
       transaction: transactionAssumptionsLatest,
-      sellerPrice: sellerPricePositionRecord,
+      sellerPrice: sellerPriceLatest === null || sellerPriceLatest.kind === "cleared" ? null
+        : sellerPriceLatest.kind === "price" ? { at: sellerPriceLatest.at, kind: "price", price: sellerPriceLatest.price, source: sellerPriceLatest.source }
+        : { at: sellerPriceLatest.at, kind: "refused", source: sellerPriceLatest.source },
+      sellerPriceEarlier: earlierSellerPrices(sellerPriceHist),
       askingPrice: screen.known.askingPrice,
       repairs: screen.known.repairs === null ? null : {
         amount: screen.known.repairs,
         provenance: pipeline.repairsSourceIsApprovalGated ? "Approved repairs" : "On file, not verified as operator-approved",
       },
       outcome: latestOutcome ? { kind: latestOutcome.kind, at: latestOutcome.at, followUpAt: latestOutcome.followUpAt } : null,
+      savedCall,
     });
-  }, [contact, contactId, screen, propertyIdentityConfirmation, transactionAssumptionsLatest, sellerPricePositionRecord, pipeline.repairsSourceIsApprovalGated, latestOutcome]);
+  }, [contact, contactId, screen, propertyIdentityConfirmation, transactionAssumptionsLatest, sellerPriceLatest, sellerPriceHist, pipeline.repairsSourceIsApprovalGated, latestOutcome, savedCall]);
 
   /* Board 14-13 autosave: the record a save may reach right now. Only when the
      page shows THIS route's contact, with its own data loaded, and the
@@ -2039,9 +2300,12 @@ export default function SellerCallWorkspace() {
   const stepState: DealStepState = useMemo(() => ({
     records: fetchError !== null || (selectedDealFields !== null && !selectedDealFields.ok) ? "unreadable"
       : writeTarget === null || sellerLoading || selectedDealFields === null ? "loading" : "ready",
-    readiness: writeTarget !== null && !sellerLoading ? readiness : null,
+    readiness: writeTarget !== null && !sellerLoading ? guidedReadiness : null,
     economics: writeTarget !== null && !sellerLoading ? board8 : null,
-    dealRepairsRecorded: selectedDealFields && selectedDealFields.ok ? selectedDealFields.repairs : null,
+    /* Captain D5 (2026-11-20): the repairs step follows the ONE shared repairs approval rule (pipeline.repairApproval):
+       blank -> enter repairs; recorded without a matching approval -> confirm the displayed amount; approved -> advance. */
+    dealRepairs: writeTarget !== null && !sellerLoading && pipeline.repairApproval ? pipeline.repairApproval.kind : null,
+    dealRepairsAmountText: pipeline.repairApproval && pipeline.repairApproval.kind !== "blank" && pipeline.repairApproval.amount !== null ? exactMoney(pipeline.repairApproval.amount) : null,   // the exact amount, as Confirm shows it
     dealAssignmentModeRecorded: selectedDealFields && selectedDealFields.ok ? selectedDealFields.assignmentMode : null,
     /* B15-30 navigation (Captain 2026-11-20, IAOS Test Probe): once THIS deal's latest outcome is an accepted agreement,
        the guided step is the contract work -- the same accepted outcome and the same agreement-scoped checklist the
@@ -2055,7 +2319,7 @@ export default function SellerCallWorkspace() {
       return { kind: "accepted" as const, checklistDone, checklistTotal: CONTRACT_READY_ITEM_KEYS.length,
         priceText: price.toLocaleString("en-US", { style: "currency", currency: "USD", minimumFractionDigits: cents ? 2 : 0, maximumFractionDigits: 2 }) };
     })(),
-  }), [fetchError, selectedDealFields, writeTarget, sellerLoading, readiness, board8, notes, screen, latestOutcome, contact]);
+  }), [fetchError, selectedDealFields, writeTarget, sellerLoading, guidedReadiness, board8, pipeline.repairApproval, notes, screen, latestOutcome, contact]);
   const nextStep: NextDealStep = useMemo(() => nextDealStep(stepState), [stepState]);
 
   /* Previous / Next (Captain 2026-11-20, from Brad's Test walkthrough). The review position belongs to ONE deal and is
@@ -2081,18 +2345,28 @@ export default function SellerCallWorkspace() {
       navigate(`/contacts/${encodeURIComponent(contactId)}/underwriting?deal=${encodeURIComponent(guidedDealId)}&focus=${encodeURIComponent(target.id)}${review ? `&step=${encodeURIComponent(target.id)}` : ""}`);
       return;
     }
+    /* Part 4: a contract step opens the Contract Workspace for THIS deal (never a picker). */
+    if (target.destination.kind === "contract") { navigate(contractWorkspaceHref(contactId, guidedDealId)); return; }
     setReviewPosition(review ? { deal: guidedDealId, step: target.id } : null);
     if (target.destination.kind === "seller_call") {
       const where = target.destination.target;
+      if (target.id === "seller_price") { document.querySelector<HTMLElement>('[data-testid="sc-nav-price"]')?.click(); requestAnimationFrame(() => { focusPriceField(); }); return; }
       requestAnimationFrame(() => { focusTestId(where, undefined, { review }); });
     }
   }
   const navFrom: DealStepId | null = reviewId ?? (nextStep.kind === "step" ? nextStep.step.id : null);
   const navForward: DealStepId | null = reviewId && nextStep.kind === "step" ? nextGuidedStep(reviewId, nextStep.step.id) : null;
+  /* Captain 2026-11-25: the header's Previous returns to the screen the operator came from -- the conversation's shared
+     back history (the same one the card buttons use) -- not the guided step order. The suggested next action stays. */
+  const conversationNav = useRef<ConversationNav | null>(null);
+  const [conversationCanBack, setConversationCanBack] = useState(false);
+  const onConversationNav = useCallback((n: ConversationNav | null) => { conversationNav.current = n; setConversationCanBack(!!n && n.canBack); }, []);
   const guidedNav: GuidedNav | null = guidedDealId !== null && nextStep.kind === "step" && navFrom !== null ? {
     reviewing: reviewId ? { id: reviewId, title: STEP_TITLE[reviewId] } : null,
     previous: previousGuidedStep(navFrom),
-    onPrevious: () => { const p = previousGuidedStep(navFrom); if (p) goToGuidedStep(p); },
+    canPrevious: conversationCanBack,
+    onJump: () => { conversationNav.current?.pushScroll("suggested"); },
+    onPrevious: () => { conversationNav.current?.back(); },
     forwardLabel: reviewId ? (navForward ? dealStepAt(stepState, navForward)?.label ?? null : nextStep.step.label) : null,
     onForward: () => goToGuidedStep(navForward),
   } : null;
@@ -2104,21 +2378,16 @@ export default function SellerCallWorkspace() {
     if (!notes || !(screen.state === "resolved" || screen.state === "unresolved")) return null;
     return latestSellerPositionForOpportunity(notes, screen.opportunity.id);
   }, [notes, screen]);
-  const durableSellerPosition: number | null = useMemo(() => {
-    const fromLedger = sellerPositionLedger;
-    const fromOutcome = latestOutcome && latestOutcome.snapshot.sellerPosition !== null ? latestOutcome : null;
-    if (fromLedger && (!latestOutcome || new Date(fromLedger.at).getTime() >= new Date(latestOutcome.at).getTime())) {
-      return fromLedger.kind === "value" ? fromLedger.value : null;
-    }
-    return fromOutcome ? fromOutcome.snapshot.sellerPosition : null;
-  }, [sellerPositionLedger, latestOutcome]);
-  /* What the resume decision restores Seller Position from: its durable value above. (Current Offer is restored from
+  /* Captain 2026-11-25: the negotiation view's Seller price is the ONE Seller price above -- the latest entry across
+     its own ledger, the outcome snapshot (as before) AND a price confirmed in the conversation. */
+  const durableSellerPosition: number | null = sellerPriceNow;
+  /* What the resume decision restores the Seller price from: its durable value above. (Current Offer is restored from
      the Opportunity field, never from here.) */
   const resumeSnapshot = useMemo(
-    () => (latestOutcome || sellerPositionLedger
+    () => (latestOutcome || sellerPositionLedger || sellerPriceLatest
       ? { sellerPosition: durableSellerPosition, currentOffer: latestOutcome ? latestOutcome.snapshot.currentOffer : null }
       : null),
-    [latestOutcome, sellerPositionLedger, durableSellerPosition],
+    [latestOutcome, sellerPositionLedger, sellerPriceLatest, durableSellerPosition],
   );
 
   /* Jess Gate clarification, INV-70 / B9-07A Phase 2 correction round 3
@@ -2131,13 +2400,17 @@ export default function SellerCallWorkspace() {
      header. Recomputed every render `currentOfferFromOpportunity` or
      `latestOutcome` changes, so it stays current for as long as the
      disagreement persists -- not just on the one hydration pass. */
+  /* B15-05 / INV-104: the deal list is older than a save confirmed since it was read, so that save's amount is the deal's
+     value here. A later read of the list always wins: a genuinely empty or different GHL value is still reported. */
+  const savedSinceRead = selected ? offerSavedSinceRead[selected.id] : undefined;
+  const currentOfferOnDeal: number | null = savedSinceRead && savedSinceRead.list === opps ? savedSinceRead.amount : currentOfferFromOpportunity;
   const currentOfferIntegrity = useMemo(() => {
     return checkCurrentOfferIntegrity({
       agreementReached: latestOutcome?.kind === "accept",
       acceptedValue: latestOutcome?.kind === "accept" ? latestOutcome.snapshot.currentOffer : null,
-      opportunityValue: currentOfferFromOpportunity,
+      opportunityValue: currentOfferOnDeal,
     });
-  }, [latestOutcome, currentOfferFromOpportunity]);
+  }, [latestOutcome, currentOfferOnDeal]);
 
   /* Jess Gate correction, 2026-09-08 -- Contract Ready checklist progress,
      made durable. Scoped to `latestOutcome.at` -- the accepted outcome's
@@ -2347,7 +2620,7 @@ export default function SellerCallWorkspace() {
     const fromRecord = (f: TransactionAssumptionDraftField | undefined) => ({ text: f && f.kind === "value" ? f.value : "", none: !!f && f.kind === "none" });
     const s0 = fromRecord(latestTa?.transactionStructure), c0 = fromRecord(latestTa?.closingPossession), t0 = fromRecord(latestTa?.titleComplications);
     const recordTa: TransactionDraftInputs = { structure: s0.text, structureNone: s0.none, closing: c0.text, closingNone: c0.none, title: t0.text, titleNone: t0.none };
-    const recordPrice = sellerPricePositionRecord && sellerPricePositionRecord.kind === "price" ? String(sellerPricePositionRecord.price) : "";
+    const recordPrice = sellerPriceNow !== null ? String(sellerPriceNow) : "";
     const recordTaSignature = JSON.stringify({
       transactionStructure: transactionFieldFromInput(recordTa.structure, recordTa.structureNone),
       closingPossession: transactionFieldFromInput(recordTa.closing, recordTa.closingNone),
@@ -2355,7 +2628,7 @@ export default function SellerCallWorkspace() {
     });
     autosave.seed({ ...writeTarget, section: "transaction-assumptions" }, recordTaSignature);
     autosave.seed({ ...writeTarget, section: "seller-price-position" },
-      sellerPricePositionRecord ? (sellerPricePositionRecord.kind === "price" ? `price:${sellerPricePositionRecord.price}` : "refused") : "none");
+      sellerPriceNow !== null ? `price:${sellerPriceNow}` : sellerPricePositionRecord && sellerPricePositionRecord.kind === "refused" ? "refused" : "none");
     autosave.seed({ ...writeTarget, section: "seller-position" }, durableSellerPosition === null ? "cleared" : String(durableSellerPosition));
     const kept = dealDrafts.current.get(dealKey);
     const ta = kept?.ta ?? recordTa;
@@ -2367,7 +2640,28 @@ export default function SellerCallWorkspace() {
     if (kept && kept.sellerPosition !== null) setSellerPositionInput(kept.sellerPosition);
     setSellerPriceRefusalPending(kept ? kept.priceRefused : false);
     dealDrafts.current.delete(dealKey);
-  }, [writeTarget, transactionAssumptionsLatest, sellerPricePositionRecord, durableSellerPosition]);
+  }, [writeTarget, transactionAssumptionsLatest, sellerPricePositionRecord, durableSellerPosition, sellerPriceNow]);
+
+  /* Captain 2026-11-25: when the Seller price on record changes while this deal stays on screen (a price confirmed in
+     the conversation, a counter saved in negotiation), every Seller price field the operator has NOT typed in since
+     follows it, and its saved baseline moves too -- so nothing shows an older figure and nothing re-sends one. A field
+     with unsaved typing keeps the typing. */
+  const followedPrice = useRef<{ deal: string | null; value: number | null }>({ deal: null, value: null });
+  useEffect(() => {
+    const deal = writeTarget ? JSON.stringify([writeTarget.contactId, writeTarget.opportunityId]) : null;
+    const prev = followedPrice.current;
+    followedPrice.current = { deal, value: sellerPriceNow };
+    if (!writeTarget || deal === null || prev.deal !== deal || prev.value === sellerPriceNow || sellerPriceNow === null) return;
+    const text = String(sellerPriceNow);
+    const sp = { ...writeTarget, section: "seller-position" }, pp = { ...writeTarget, section: "seller-price-position" };
+    const spSig = sellerPositionSignature();
+    if (spSig === null || !autosave.isDirty(sp, spSig)) { setSellerPositionInput(text); autosave.seed(sp, text); }
+    const ppSig = sellerPriceDraft().signature;
+    /* While Save at Summary is on, this section is one of the Save plan's own typed inputs: changing it here would make
+       the plan read a conflict with what was just saved (save-rendered LEAVE checks). It follows only while it autosaves. */
+    if (!saveEnabled && (ppSig === null || !autosave.isDirty(pp, ppSig))) { setSellerPricePositionInput(text); setSellerPriceRefusalPending(false); autosave.seed(pp, `price:${text}`); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [writeTarget, sellerPriceNow]);
 
   /* What each editable section shows now, and the one page-wide fallback. */
   const taTarget = sectionTarget("transaction-assumptions");
@@ -2390,6 +2684,59 @@ export default function SellerCallWorkspace() {
     if (priceDirty) saveSellerPricePosition();
     if (spDirty) saveSellerPosition();
   }
+
+  /* B15-30 / INV-140 -- finish-and-resume. Research & Callback schedules through the EXISTING Follow-Up outcome
+     (handleRecordOutcome, with its reservation, callback, notes and reconcile unchanged), and reports what actually
+     happened from this deal's records: done only when this deal's latest outcome is that Follow-Up at that time. */
+  const [researchCallback, setResearchCallback] = useState<{ deal: string; iso: string } | null>(null);
+  /* B15-30 / INV-140 (Captain build GO 2026-12-02): the ONE callback scheduler (header Set Callback, Research & Callback,
+     Dashboard Reschedule via ?schedule=1) and the header Finish Call. */
+  const [schedulerOpen, setSchedulerOpen] = useState(false);
+  const [finishRequest, setFinishRequest] = useState(0);
+  const scheduleParamUsed = useRef<string | null>(null);
+  useEffect(() => {
+    const deal = screen.state === "resolved" || screen.state === "unresolved" ? screen.opportunity.id : null;
+    if (searchParams.get("schedule") === "1" && deal && writeTarget && !sellerLoading && scheduleParamUsed.current !== deal) {
+      scheduleParamUsed.current = deal;
+      setSchedulerOpen(true);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, screen, writeTarget, sellerLoading]);
+  const finishResume: FinishResume | null = (screen.state === "resolved" || screen.state === "unresolved") && writeTarget && !sellerLoading ? (() => {
+    const deal = screen.opportunity.id;
+    const mine = researchCallback && researchCallback.deal === deal ? researchCallback : null;
+    const done = mine && latestOutcome && latestOutcome.kind === "follow_up" && latestOutcome.followUpAt !== null && Date.parse(latestOutcome.followUpAt) === Date.parse(mine.iso);
+    /* The contact's callback field is known and EMPTY (cleared on the Dashboard): the deal's Follow-Up is not active. */
+    const cleared = passCallback === null;
+    /* B15-30 / INV-140 (Captain GO 2026-12-02): this property's callback cancelled on its own from the Dashboard. */
+    const cancelled = !!(notes && latestOutcome && latestOutcome.kind === "follow_up" && latestOutcome.followUpAt
+      && isCallbackCancelled(notes, deal, { at: latestOutcome.at, followUpAt: latestOutcome.followUpAt }));
+    const active = latestOutcome && latestOutcome.kind === "follow_up" && latestOutcome.followUpAt && !cleared && !cancelled
+      ? { at: latestOutcome.followUpAt, reason: latestOutcome.reason } : null;
+    return {
+      existing: active,
+      contactCallbackCleared: cleared,
+      callbackCancelled: cancelled,
+      scheduler: { open: schedulerOpen, setOpen: setSchedulerOpen },
+      finishRequest,
+      who: { seller: contact && contact.id === contactId ? contactName(contact) : "", property: screen.opportunity.name },
+      facts: { arvApproved: matchedArvApproval !== null, repairsApproved: pipeline.repairsSourceIsApprovalGated, addressConfirmed: propertyIdentityConfirmation !== null },
+      saved: savedCall,
+      outcome: latestOutcome ? { kind: latestOutcome.kind, at: latestOutcome.at, followUpAt: latestOutcome.followUpAt, reason: latestOutcome.reason } : null,
+      scheduleCallback: async (iso: string, reason?: string) => { setResearchCallback({ deal, iso }); await handleRecordOutcome("follow_up", { followUpAt: iso, reason }); },
+      /* Captain 2026-12-02: back to the Dashboard, carrying who, which property and the recorded result (navigation
+         state only; nothing is written). */
+      onFinished: (result: FinishedCall) => {
+        const seller = contact && contact.id === contactId ? contactName(contact) : "";
+        navigate("/dashboard", { state: { finishedCall: { seller, property: screen.opportunity.name, result,
+          href: `/contacts/${encodeURIComponent(contactId ?? "")}/seller-call?deal=${encodeURIComponent(deal)}` } } });
+      },
+      callbackStatus: !mine ? null
+        : recordingOutcome === "follow_up" ? { kind: "recording" }
+        : done ? { kind: "done", text: formatCallbackCT(mine.iso) }
+        : outcomeActionError ? { kind: "error", text: outcomeActionError } : null,
+    };
+  })() : null;
 
   /* B15-03 / INV-103 slice C -- Save at Summary for the deal on screen. The plan is built from the
      conversation draft plus what this page has already read (the latest Transaction assumptions, Seller price
@@ -2440,6 +2787,50 @@ export default function SellerCallWorkspace() {
           results: conversationSaves.results(key),
         });
       },
+      /* Seller Workspace Plan v3 Part 1 (C-D2): the ONE existing save Confirm & Next sends for a question, or null.
+         Property verification -> the property identity confirmation the page already records (for the address ON
+         the contact, exactly as handleConfirmPropertyIdentity writes it). Price expectations -> this plan's own
+         Seller price position item (only when the seller's stated price was typed in the conversation). */
+      step: (q: QuestionId, draft: ConversationDraft, callId: string): PlanItem | null => {
+        const key = `${t.contactId}|${t.opportunityId}`;
+        if (q === "address") {
+          const c = contact && contact.id === t.contactId ? contact : null;
+          return buildIdentityItem({
+            opportunityId: t.opportunityId,
+            contactAddress: c ? formatAddress(c) : null,
+            contact: { street: c?.address1 ?? "", city: c?.city ?? "", state: c?.state ?? "", zip: c?.postalCode ?? "" },
+            confirmed: propertyIdentityConfirmation !== null,
+            draft, results: conversationSaves.results(key),
+          });
+        }
+        if (q === "price") {
+          const raw = draft.answers.price?.fields.amount ?? "";
+          if (raw.trim() === "") return null;
+          // While Save at Summary is off, the Seller price position section below autosaves on its own. Two different
+          // unsaved entries for the same fact are never resolved silently (the plan's own rule): nothing is sent.
+          if (!saveEnabled && priceDirty && priceDraftNow.signature !== null) {
+            const parsed = parseAcquisitionPriceInput(raw);
+            if (parsed.kind !== "value" || priceDraftNow.signature !== `price:${parsed.value}`) {
+              return { id: "price", label: SAVE_ITEM_LABEL.price, action: "not_saved", signature: null, write: null,
+                text: "Not saved: the seller's stated price and the unsaved Seller price position entry in Deal tools differ. Make them the same, or clear one. Your answer is kept." };
+            }
+          }
+          return buildSavePlan({
+            opportunityId: t.opportunityId, callId, draft, previewAt: new Date().toISOString(),
+            record: {
+              transaction: null,
+              /* Compared with the CURRENT Seller price (after a counter, re-confirming an earlier figure records it again). */
+              sellerPrice: sellerPriceLatest && sellerPriceLatest.kind === "price" ? { kind: "price", price: sellerPriceLatest.price }
+                : sellerPriceLatest && sellerPriceLatest.kind === "refused" ? { kind: "refused" } : null,
+              sellerPosition: durableSellerPosition,
+              occupancy: recordOccupancy,
+            },
+            sections: null,
+            results: conversationSaves.results(key),
+          }).items.find((i) => i.id === "price") ?? null;
+        }
+        return null;
+      },
       /* The coordinator calls the onConfirmed of the Save that started the operation (also for a later Check again
          or a late answer), so this closure holds the inputs exactly as that Save submitted them. */
       onConfirmed: (dealKey: string, item: { id: SaveItemId; signature: string }, sent: SentRecord) => {
@@ -2477,12 +2868,135 @@ export default function SellerCallWorkspace() {
     };
   })() : null;
 
+  /* Part 3 (Captain 2026-11-29): Offer Strategy and Negotiation on ONE screen, for the deal on screen. Every figure is the
+     existing engines' (Board 8 Target / Max, the ONE Seller price, readiness); the writes are the existing ones (Current
+     Offer coordinator, Seller price ledger, above-Max override note); the Considering Offer is page state only. */
+  const aboveMaxPending = negotiationPosition && negotiationPosition.status === "above_max"
+    ? { amount: negotiationPosition.amountAboveMax, acknowledged: negotiationOverrideIsCurrent } : null;
+  const offerStatusNow = dealBarOppId !== null && currentOffer !== null ? offerSaves.statusFor(dealBarOppId, currentOffer) : null;
+  useEffect(() => {
+    if (dealBarOppId !== null && currentOffer !== null && offerStatusNow === "recorded") setConfirmedOfferByDeal((m) => (m[dealBarOppId] === currentOffer ? m : { ...m, [dealBarOppId]: currentOffer }));
+    /* INV-104: only a save seen going from "saving" to "recorded" for this deal counts as newer than the deal list. */
+    const before = lastOfferStatus.current;
+    lastOfferStatus.current = { deal: dealBarOppId, status: offerStatusNow };
+    if (dealBarOppId !== null && currentOffer !== null && offerStatusNow === "recorded" && before.deal === dealBarOppId && before.status === "saving") {
+      setOfferSavedSinceRead((m) => ({ ...m, [dealBarOppId]: { amount: currentOffer, list: opps } }));
+    }
+  }, [dealBarOppId, currentOffer, offerStatusNow]);
+  const confirmedOffer: number | null = dealBarOppId !== null && confirmedOfferByDeal[dealBarOppId] !== undefined ? confirmedOfferByDeal[dealBarOppId] : currentOfferFromOpportunity;
+  /* Accepting the amount already confirmed on the deal is unchanged; any other amount would be a new offer (Confirm Accept
+     saves it first), so it needs the saved sales too. */
+  const acceptSalesReason = currentOffer !== null && currentOffer !== confirmedOffer && offerSales.reason ? `${money(currentOffer)} is not recorded on this deal yet. ${offerSales.reason}` : null;
+  const acceptBase = acceptAvailability({ currentOffer, readiness, aboveMax: aboveMaxPending });
+  const acceptNow = acceptSalesReason ? { available: false, reasons: [...acceptBase.reasons, acceptSalesReason] } : acceptBase;
+  /* A figure on screen that is not the confirmed one: its state in words and the ONE next click (never a re-send of an
+     unresolved save -- that is Check again, the existing reconciliation). */
+  const pendingOffer = currentOffer !== null && offerStatusNow !== null && !(offerStatusNow === "recorded" || currentOffer === confirmedOffer) ? (
+    offerStatusNow === "saving" ? { amount: currentOffer, status: "saving now", next: "wait for the save to finish.", action: null }
+    : offerStatusNow === "unresolved" || offerStatusNow === "unconfirmed" ? { amount: currentOffer,
+        status: offerStatusNow === "unresolved" ? (offerSaves.unresolvedMessage(dealBarOppId) ?? "an earlier save may still reach the deal") : "sent, but the deal did not read it back",
+        next: "Check again. It reads the deal's reservation and never re-sends. If it stays blocked, nothing more can be saved for this deal's offer until the recovery procedure it names is done: check the deal in GHL first.",
+        action: { label: "Check again", busy: checkingOffer, onClick: () => { void handleCheckOfferAgain(); } } }
+    : offerStatusNow === "failed" ? { amount: currentOffer, status: `the save failed${offerSaves.failureFor(dealBarOppId, currentOffer) ? ` (${offerSaves.failureFor(dealBarOppId, currentOffer)})` : ""}`, next: `record it again${readinessGate(newOfferReadiness).ready ? "" : " once the deal is OFFER READY"}.`, action: { label: `Record ${money(currentOffer)} again`, busy: false, onClick: () => recordConsideringOffer(String(currentOffer)) } }
+    : { amount: currentOffer, status: "typed, not recorded", next: `press Record to make it the Current Offer${readinessGate(newOfferReadiness).ready ? "" : " (the deal must be OFFER READY)"}.`, action: { label: `Record ${money(currentOffer)} as Current Offer`, busy: false, onClick: () => recordConsideringOffer(String(currentOffer)) } }
+  ) : null;
+  const shownOfferMsg = offerRecordMsg && offerRecordMsg.deal === dealBarOppId && !(offerRecordMsg.reason === "not_ready" && readinessGate(newOfferReadiness).ready) ? offerRecordMsg.text : null;
+  /* Seller Workspace Part 4 (Captain GO 2026-11-30; plan v4 Part 4): the Contract tab, for the deal on screen. Before
+     agreement it names exactly what is missing (lib/contract-tab.ts, from the same checks that gate Confirm Accept, the
+     Current Offer save state and the recorded outcome) and one click opens Offer Strategy on the control that resolves
+     it. After agreement it opens the Contract Workspace for THIS deal. Display and navigation only: nothing is written. */
+  const contractTabNow = dealBarOppId !== null ? contractTab({
+    contactId, dealId: dealBarOppId,
+    agreement: stepState.agreement ?? { kind: "none" },
+    confirmedOffer,
+    pendingOffer: pendingOffer && offerStatusNow !== null && offerStatusNow !== "recorded" ? { amount: pendingOffer.amount, state: offerStatusNow } : null,
+    gate: readinessGate(readiness),
+    aboveMax: aboveMaxPending,
+    latestOutcome: latestOutcome?.kind ?? null,
+  }) : null;
+  /** Opens Offer Strategy (as its tab does) and focuses the control that resolves `item`, once it is on screen. */
+  function goToOfferStrategy(item: ContractMissing) {
+    conversationNav.current?.openActivity("offer");
+    let tries = 0;
+    const tick = () => {
+      const el = document.querySelector<HTMLElement>(`[data-testid="${item.target}"]`);
+      if (el && el.offsetParent !== null) { focusTestId(item.target); return; }
+      if (++tries < 60) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+  const offerStrategyPanel = dealBarOppId !== null && (screen.state === "resolved" || screen.state === "unresolved") ? (
+    <OfferStrategyPanel
+      sales={seeSales("offer-see-sales")}
+      target={board8 && board8.status === "calculated" && board8.target.status === "calculated" ? board8.target.targetAcquisitionPrice : null}
+      max={board8 && board8.status === "calculated" ? board8.maxSupportedOffer : null}
+      sellerPrice={sellerPriceNow}
+      sellerPriceEarlier={earlierSellerPrices(sellerPriceHist)}
+      counter={sellerPositionInput}
+      counterBlocked={sellerPriceNow === null ? "Enter the seller's price at Price expectations first." : null}
+      onCounter={handleSellerPositionChange}
+      onCounterBlur={(e) => { if (isLifecycleBlur(e.currentTarget)) return; saveSellerPosition(); }}
+      onCounterKeyDown={saveOnEnter(saveSellerPosition)}
+      counterStatus={spStatus.kind === "saving" ? "Saving…" : spStatus.kind === "error" ? `Not saved: ${spStatus.message}` : spDirty ? "Not saved yet" : null}
+      gate={readinessGate(newOfferReadiness)}
+      salesReason={offerSales.reason}
+      onReadSales={offerSales.state === "unavailable" ? offerSales.reload : null}
+      considering={consideringByDeal[dealBarOppId] ?? ""}
+      onConsidering={(v) => { const deal = dealBarOppId; setOfferRecordMsg(null); setConsideringByDeal((m) => ({ ...m, [deal]: v })); }}
+      confirmedOffer={confirmedOffer}
+      pendingOffer={pendingOffer}
+      onRecord={() => recordConsideringOffer()}
+      recordMessage={shownOfferMsg}
+      aboveMax={aboveMaxPending && currentOffer !== null ? {
+        offer: currentOffer, amount: aboveMaxPending.amount, acknowledged: aboveMaxPending.acknowledged, overrideReason: negotiationOverride?.reason ?? null,
+        checked: overrideAcknowledged, reason: overrideReasonDraft, error: overrideActionError, busy: overrideWriteBusy,
+        onChecked: setOverrideAcknowledged, onReason: setOverrideReasonDraft, onAcknowledge: () => { void handleOverrideAndContinue(); },
+      } : null}
+      accept={acceptNow}
+      onOpenOutcome={() => { conversationNav.current?.pushScroll(); if (!focusTestId("call-outcome-panel")) focusTestId("negotiation-panel"); }}
+    />
+  ) : null;
+  const contractTabPanel = contractTabNow && offerStrategyPanel ? <ContractTabPanel tab={contractTabNow} onGo={goToOfferStrategy} /> : null;
+
+  /* Captain 2026-11-25: what the conversation shows in fields the operator has not typed in -- the contact's address
+     (an unknown unit stays blank) and the current Seller price. */
+  const conversationKnown = useMemo(() => {
+    const k: Record<string, string> = {};
+    if (contact && contact.id === contactId) {
+      k["address.street"] = contact.address1 ?? ""; k["address.city"] = contact.city ?? "";
+      k["address.state"] = contact.state ?? ""; k["address.zip"] = contact.postalCode ?? "";
+    }
+    if (sellerPriceNow !== null) k["price.amount"] = String(sellerPriceNow);
+    return k;
+  }, [contact, contactId, sellerPriceNow]);
+
+  /* Seller Workspace Plan v3 Part 1 -- the activity bar (layout only). The current activity is the existing next-step
+     model's; each section opens its EXISTING tool: Underwriting in a new tab (so this page and its drafts stay), or a
+     focus on the panel already on this page. Nothing is written. */
+  const workspaceActivity: WorkspaceActivity | null = guidedDealId !== null ? {
+    current: currentActivity(nextStep),
+    nextText: nextStep.kind === "step" ? `${nextStep.step.label}. ${nextStep.step.reason}` : null,
+    open: (id: ActivityId) => {
+      const uw = (focus: string) => window.open(`/contacts/${encodeURIComponent(contactId)}/underwriting?deal=${encodeURIComponent(guidedDealId)}&focus=${encodeURIComponent(focus)}`, "_blank", "noopener");
+      if (id === "condition") { if (!focusTestId("repairs-approval-panel")) uw("repairs"); return; }
+      if (id === "comps") { uw("arv"); return; }
+      if (id === "offer") { focusTestId("negotiation-panel"); return; }
+      if (id === "contract") {
+        /* Part 4: after agreement, the Contract Workspace for THIS deal; before it, the existing outcome panel. */
+        if (stepState.agreement?.kind === "accepted") { navigate(contractWorkspaceHref(contactId, guidedDealId)); return; }
+        focusTestId("call-outcome-panel");
+      }
+    },
+  } : null;
+
 
   /* The facts a recorded outcome captures, taken verbatim from what this
      page has already computed -- no recomputation, no second source. */
   function buildOutcomeSnapshot(): OutcomeSnapshot {
     return {
-      sellerPosition,
+      /* Captain walkthrough 2026-11-30: the outcome records the last CONFIRMED Seller price, never a typed, unsaved or
+         refused counter. */
+      sellerPosition: sellerPriceNow,
       currentOffer,
       targetAcquisitionPrice: board8 && board8.status === "calculated" && board8.target.status === "calculated" ? board8.target.targetAcquisitionPrice : null,
       maxSupportedOffer: board8 && board8.status === "calculated" ? board8.maxSupportedOffer : null,
@@ -2539,8 +3053,10 @@ export default function SellerCallWorkspace() {
           separate "freeze" step is needed here beyond the write itself:
           freezing is a property of a later render observing the Note,
           not an action this function performs. */
-  async function handleRecordOutcome(kind: CallOutcomeKind) {
+  async function handleRecordOutcome(kind: CallOutcomeKind, opts: { followUpAt?: string; reason?: string } = {}) {
     if (!(screen.state === "resolved" || screen.state === "unresolved")) return;
+    /* B15-30 / INV-140: Research & Callback passes the agreed time; the Follow-Up form passes nothing (its input). */
+    const followUpAtValue = opts.followUpAt ?? followUpAtInput;
     /* B15-27b r2 (Bones finding 3) -- the outcome form, its inputs and its error
        belong to the exact DEAL this outcome started on (contact + opportunity).
        A late result never clears or reports on another deal, even of the same
@@ -2561,6 +3077,11 @@ export default function SellerCallWorkspace() {
       setOutcomeActionError("Still checking this contact for a scheduled callback. Confirm Pass once it has loaded.");
       return;
     }
+    /* INV-131: the backstop behind the disabled button -- an amount not yet on the deal is a new offer. Nothing is written. */
+    if (kind === "accept" && acceptSalesReason) {
+      setOutcomeActionError(`Cannot record acceptance -- ${acceptSalesReason}`);
+      return;
+    }
     const nowIso = new Date().toISOString();
     const snapshot = buildOutcomeSnapshot();
     const attempt = attemptRecordOutcome({
@@ -2569,8 +3090,9 @@ export default function SellerCallWorkspace() {
       operator: null,
       at: nowIso,
       snapshot,
-      reason: passReasonInput,
-      followUpAt: followUpAtInput,
+      /* B15-30 / INV-140: a Follow-Up carries ITS callback reason (the shared scheduler's one line), never a Pass draft. */
+      reason: kind === "follow_up" ? (opts.reason ?? "") : passReasonInput,
+      followUpAt: followUpAtValue,
     });
     if (!attempt.ok) {
       setOutcomeActionError(attempt.error);
@@ -2592,7 +3114,7 @@ export default function SellerCallWorkspace() {
        about to be sent, removed when the outcome is recorded, kept with the
        message when it fails (wherever the page is by then). */
     const outcomeDraftId = outcomeDraft.identityFor({ contactId: forContact, opportunityId: screen.opportunity.id });
-    const outcomeDraftValues = { form: kind, passReason: passReasonInput, followUpAt: followUpAtInput };
+    const outcomeDraftValues = { form: kind, passReason: passReasonInput, followUpAt: followUpAtValue };
     try {
       if (kind === "accept") {
         /* attemptRecordOutcome already required snapshot.currentOffer
@@ -2682,7 +3204,9 @@ export default function SellerCallWorkspace() {
         }
         // B15-27b P2: a recorded agreement clears this deal's outcome draft. B15-27b r2 (Bones finding 2): a
         // failure leaves it "sending" -- these stages do not prove nothing was sent.
-        if (!(result.stage === "offer_failed" || result.stage === "offer_unconfirmed" || result.stage === "note_failed")) outcomeDraft.remove(outcomeDraftId);
+        if (!(result.stage === "offer_failed" || result.stage === "offer_unconfirmed" || result.stage === "note_failed" || result.stage === "acceptance_refused")) outcomeDraft.remove(outcomeDraftId);
+        // INV-104: the server proved the agreement note was never sent: the draft is kept as failed, with the reason.
+        if (result.stage === "acceptance_refused") outcomeDraft.markFailed(outcomeDraftId, result.message);
         // B15-27b r2 (Bones finding 4): the originating deal's timestamp recovery is recorded (or cleared) for
         // that deal BEFORE the visibility return, so an Accept that finishes while its contact is hidden keeps it.
         if (result.stage === "timestamp_failed") setTimestampRecovery({ pendingTimestamp: result.pendingTimestamp });
@@ -2692,7 +3216,7 @@ export default function SellerCallWorkspace() {
           setOutcomeActionError(offerSaves.unresolvedMessage(acceptOppId) ?? result.message);
           return;
         }
-        if (result.stage === "note_failed") {
+        if (result.stage === "note_failed" || result.stage === "acceptance_refused") {
           setOutcomeActionError(result.message);
           return;
         }
@@ -2756,7 +3280,7 @@ export default function SellerCallWorkspace() {
       outcomeDraft.markSending(outcomeDraftId, outcomeDraftValues);   // B15-27b P2
       try {
         if (kind === "follow_up") {
-          const followUpIso = new Date(followUpAtInput).toISOString();
+          const followUpIso = new Date(followUpAtValue).toISOString();
           const cb = await scheduleCallbackGated({
             contacts: {
               setCallbackDatetime: (id: string, iso: string | null) => ghl.contacts.setCallbackDatetime(id, iso, { requestId: followIds.callback }),
@@ -2909,6 +3433,21 @@ export default function SellerCallWorkspace() {
     }
   }
 
+  /* B8-10 / INV-53: what was last discussed, from the recorded outcome (never recomputed). */
+  const resumeContext: string = latestOutcome
+    ? `Resuming — last discussed: ${OUTCOME_LABEL[latestOutcome.kind]} on ${new Date(latestOutcome.at).toLocaleString()}. `
+      + `At that time — Seller Position: ${moneyOrUnknown(latestOutcome.snapshot.sellerPosition)}, `
+      + `Current Offer: ${moneyOrUnknown(latestOutcome.snapshot.currentOffer)}, `
+      + `Target: ${moneyOrUnknown(latestOutcome.snapshot.targetAcquisitionPrice)}, `
+      + `Max: ${moneyOrUnknown(latestOutcome.snapshot.maxSupportedOffer)}, `
+      + `Spread: ${moneyOrUnknown(latestOutcome.snapshot.expectedSpread)}, `
+      + `Offer Readiness: ${latestOutcome.snapshot.readinessStatus.replace("_", " ")}.`
+      + (latestOutcome.kind === "follow_up" && latestOutcome.followUpAt ? ` Follow-up set for ${new Date(latestOutcome.followUpAt).toLocaleString()}.` : "")
+      + (latestOutcome.kind === "pass" && latestOutcome.reason ? ` Reason: ${latestOutcome.reason}` : "")
+    : hasKnownFacts
+      ? "Resuming — deal facts already on file for this contact."
+      : "Starting fresh — no deal facts on file for this contact yet.";
+
   return (
     <Shell
       contactId={contactId}
@@ -2920,7 +3459,7 @@ export default function SellerCallWorkspace() {
           {notesOpen ? (
             <SellerCallNotesPanel
               notes={notesReady ? notes : null}
-              onClose={() => { setNotesOpen(false); notesToggleRef.current?.focus(); }}
+              onClose={closeNotesHistory}
             />
           ) : null}
         </div>
@@ -2941,7 +3480,11 @@ export default function SellerCallWorkspace() {
             : null}
         </div>
         <div style={{ fontSize: "12px", color: "#475569", marginTop: "2px" }}>
-          {formatAddress(contact)}{contact?.phone ? ` · ${formatPhone(contact.phone)}` : ""}
+          <span data-testid="seller-call-address-on-record">
+            {fetchError === null && contact?.id === contactId && formatAddress(contact) !== "—"
+              ? `Address on record: ${formatAddress(contact)}`
+              : "Address on record unavailable"}
+          </span>{contact?.phone ? ` · ${formatPhone(contact.phone)}` : ""}
         </div>
       </div>
 
@@ -2963,21 +3506,9 @@ export default function SellerCallWorkspace() {
           bounded outcome exists, "what was last discussed" resumes from
           it directly -- the note's own recorded snapshot, never
           recomputed. */}
-      {!loading && fetchError === null ? (
+      {!loading && fetchError === null && briefState === "none" ? (
         <div style={{ fontSize: "12px", color: "#64748B", margin: "10px 0 4px" }} data-testid="seller-call-resume-context">
-          {latestOutcome
-            ? `Resuming — last discussed: ${OUTCOME_LABEL[latestOutcome.kind]} on ${new Date(latestOutcome.at).toLocaleString()}. `
-              + `At that time — Seller Position: ${moneyOrUnknown(latestOutcome.snapshot.sellerPosition)}, `
-              + `Current Offer: ${moneyOrUnknown(latestOutcome.snapshot.currentOffer)}, `
-              + `Target: ${moneyOrUnknown(latestOutcome.snapshot.targetAcquisitionPrice)}, `
-              + `Max: ${moneyOrUnknown(latestOutcome.snapshot.maxSupportedOffer)}, `
-              + `Spread: ${moneyOrUnknown(latestOutcome.snapshot.expectedSpread)}, `
-              + `Offer Readiness: ${latestOutcome.snapshot.readinessStatus.replace("_", " ")}.`
-              + (latestOutcome.kind === "follow_up" && latestOutcome.followUpAt ? ` Follow-up set for ${new Date(latestOutcome.followUpAt).toLocaleString()}.` : "")
-              + (latestOutcome.kind === "pass" && latestOutcome.reason ? ` Reason: ${latestOutcome.reason}` : "")
-            : hasKnownFacts
-              ? "Resuming — deal facts already on file for this contact."
-              : "Starting fresh — no deal facts on file for this contact yet."}
+          {resumeContext}
         </div>
       ) : null}
 
@@ -3014,19 +3545,31 @@ export default function SellerCallWorkspace() {
             body={dealNotice ? dealNotice.body : "This contact holds more than one opportunity. IAOS does not assume the first one is the deal."}
           />
           <div data-testid="deal-chooser" data-requested={requestedDeal.requested} style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "14px" }}>
-            {requestedDeal.requested === "pending" ? null : screen.candidates.map((c) => (
+            {requestedDeal.requested === "pending" ? null : screen.candidates.map((c) => {
+              /* B15-30 / INV-140: each deal's own latest Follow-Up, and which one the contact's scheduled callback is for. */
+              const o = chooserOutcomes?.get(c.id) ?? null;
+              const isCallbackDeal = chooserCallbackDeal === c.id;
+              return (
               <button
                 key={c.id}
+                data-testid={`deal-choice-${c.id}`}
+                data-callback={isCallbackDeal ? "true" : "false"}
                 onClick={() => setChosenId(c.id)}
                 style={{
                   textAlign: "left", padding: "12px 16px", background: "#0F172A",
-                  border: "1px solid #1E293B", borderRadius: "8px", color: "#E2E8F0",
+                  border: isCallbackDeal ? "1px solid #1EC8FF" : "1px solid #1E293B", borderRadius: "8px", color: "#E2E8F0",
                   fontSize: "13px", cursor: "pointer",
                 }}
               >
                 {c.name}
+                {o && o.kind === "follow_up" && o.followUpAt ? (
+                  <span data-testid={`deal-choice-callback-${c.id}`} style={{ display: "block", fontSize: "11px", color: isCallbackDeal ? "#1EC8FF" : "#94A3B8", marginTop: "2px" }}>
+                    {isCallbackDeal ? "Scheduled callback: " : "Follow-Up recorded for "}{formatCallbackCT(o.followUpAt)}
+                  </span>
+                ) : null}
               </button>
-            ))}
+              );
+            })}
           </div>
         </div>
       ) : null}
@@ -3067,7 +3610,15 @@ export default function SellerCallWorkspace() {
                 without covering anything the bar does not already cover. */}
             <div style={{ display: "flex", gap: "12px", alignItems: "flex-start" }}>
               <div style={{ flex: "1 1 auto", minWidth: 0 }}>
-                <DealBar cells={dealBarCells} compact />
+                <DealBar cells={dealBarCells} compact spreadStatus={spreadStatus} />
+                {/* B15-26 (INV-134): the spread warning at the Current Offer, as text. Only once a spread exists;
+                    before that the Spread cell already names what is missing. */}
+                {spreadStatus.kind !== "neutral" ? (
+                  <div data-testid="seller-call-spread-status" data-spread-status={spreadStatus.kind} role="status"
+                    style={{ fontSize: "11px", fontWeight: 600, lineHeight: 1.4, color: SPREAD_STATUS_COLOR[spreadStatus.kind], margin: "-2px 0 4px" }}>
+                    {spreadStatus.text}
+                  </div>
+                ) : null}
                 {sellerLoading ? (
                   <div role="status" data-testid="seller-call-loading-seller"
                     style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "#F59E0B", margin: "-8px 0 10px" }}>
@@ -3075,24 +3626,42 @@ export default function SellerCallWorkspace() {
                     Loading the selected seller. Answers are locked until their details arrive.
                   </div>
                 ) : null}
-                {readiness ? <ReadinessBadge readiness={readiness} compact /> : null}
+                {newOfferReadiness ? <ReadinessBadge readiness={latestOutcome?.kind === "accept" ? readiness! : newOfferReadiness} compact /> : null}
                 {/* B15-30 / INV-140 (Captain REVISE 2026-11-19) -- the ONE Next action for the selected deal, in the
                     sticky bar so it is visible without scrolling; ReadinessBadge above is unchanged. While another
                     seller's deal is still the "selected" one (this route's seller still loading), it names no deal:
                     the step is "checking" and it must not point at the previous seller's deal. */}
                 {selected ? (
                   <DealNextStepPanel next={nextStep} contactId={contactId}
-                    dealId={writeTarget !== null && !sellerLoading && writeTarget.opportunityId === selected.id ? selected.id : null} nav={guidedNav} />
+                    dealId={writeTarget !== null && !sellerLoading && writeTarget.opportunityId === selected.id ? selected.id : null} nav={guidedNav} quiet={briefState === "open"} />
                 ) : null}
               </div>
               <div style={{ flex: "0 0 auto", paddingTop: "10px", display: "flex", flexDirection: "column", alignItems: "flex-end", gap: "6px" }}>
-                <div ref={setCompactCallSlot} data-testid="seller-call-compact-call-slot" />
+                <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                  {/* B15-30 / INV-140 (Captain build GO 2026-12-02): beside Call, from any question. Placed to its LEFT so the
+                      compact Call keeps its own place at the right edge (it must never land on a field: AirDroid suite). */}
+                  <button type="button" data-testid="seller-call-set-callback" disabled={!writeTarget || sellerLoading}
+                    onClick={() => setSchedulerOpen(true)} style={COMPACT_BUTTON_STYLE}>Set Callback</button>
+                  <button type="button" data-testid="seller-call-finish-call" disabled={!writeTarget || sellerLoading}
+                    onClick={() => setFinishRequest((n) => n + 1)} style={COMPACT_BUTTON_STYLE}>Finish Call</button>
+                  <div ref={setCompactCallSlot} data-testid="seller-call-compact-call-slot" />
+                </div>
                 {/* B15-06: Notes history (read-only), reachable from the bar while talking. */}
+                {/* Captain 2026-11-30: when Call Notes has no room beside the work, the existing Notes button opens it. */}
+                {/* While a notes panel is open the button closes it (opening the history narrows the page, which must not
+                    change what the button does); otherwise it opens the history, or Call Notes where it has no room beside. */}
                 <button type="button" ref={notesToggleRef} data-testid="seller-call-notes-toggle"
-                  aria-expanded={notesOpen} aria-controls={notesOpen ? "seller-call-notes-panel" : undefined}
-                  onClick={() => setNotesOpen((open) => !open)} style={COMPACT_BUTTON_STYLE}>
-                  {notesOpen ? "Hide notes" : "Notes"}
+                  data-opens={notesOpen || callNotesBeside ? "history" : "call-notes"}
+                  aria-expanded={notesOpen || callNotesOpen} aria-controls={notesOpen ? "seller-call-notes-panel" : callNotesOpen ? "seller-call-draft-notes" : undefined}
+                  onClick={() => {
+                    if (notesOpen) closeNotesHistory();
+                    else if (callNotesOpen) setCallNotesOpen(false);
+                    else if (callNotesBeside) setNotesOpen(true);
+                    else openCallNotes();
+                  }} style={COMPACT_BUTTON_STYLE}>
+                  {notesOpen ? "Hide notes history" : callNotesOpen ? "Hide call notes" : callNotesBeside ? "Notes history" : "Call notes"}
                 </button>
+                <button type="button" data-testid="seller-call-deal-tools-jump" onClick={goToDealTools} style={COMPACT_BUTTON_STYLE}>Deal tools</button>
                 {/* Board 14-13 autosave: the one manual fallback for the whole page. Shown only while something is unsaved
                     or a save failed; it saves (or retries) every such section of the deal on screen. */}
                 {!saveEnabled && (pageHasUnsaved || pageSaving) ? (
@@ -3111,6 +3680,7 @@ export default function SellerCallWorkspace() {
               to the loaded deal (writeTarget is null while a seller is loading,
               and then no control shows and nothing can be saved). */}
           <SellerConversation
+            finish={finishResume}
             dealKey={writeTarget && !sellerLoading ? `${writeTarget.contactId}|${writeTarget.opportunityId}` : null}
             env={CONFIG.locationId}
             record={writeTarget && !sellerLoading ? writeTarget : null}
@@ -3122,13 +3692,38 @@ export default function SellerCallWorkspace() {
             staleRead={refreshReadError !== null}
             repairsHref={`/contacts/${contactId}/underwriting`}
             save={conversationSave}
+            activity={workspaceActivity}
+            known={conversationKnown}
+            onNav={onConversationNav}
+            callNotesOpen={callNotesOpen}
+            onCloseCallNotes={() => { setCallNotesOpen(false); notesToggleRef.current?.focus(); }}
+            onShowNotesHistory={openDrawerHistory}
+            onNotesLayout={onNotesLayout}
+            belowSlotRef={setDealToolsSlot}
+            onBrief={setBriefState}
+            lastDiscussed={resumeContext}
+            priceSales={seeSales("price-see-sales")}
+            panels={writeTarget && !sellerLoading && contact && contact.id === contactId && (screen.state === "resolved" || screen.state === "unresolved") ? {
+              /* Seller Workspace Part 2: the SAME tools Underwriting shows, for THIS deal, inline (keyed by the deal, so
+                 another deal always starts fresh -- as on Underwriting). Repair approval re-reads this page. */
+              condition: <PropertyConditionPanel key={writeTarget.opportunityId} opportunityId={writeTarget.opportunityId} onPersisted={() => setRereadTick((t) => t + 1)} />,
+              /* Captain 2026-11-29: a confirmed ARV approval re-reads this deal, so the header's ARV, Target and Max update at once. */
+              offer: offerStrategyPanel,
+              contract: contractTabPanel,
+              comps: <ArvCompsWorkspace key={writeTarget.opportunityId} contact={contact} opportunityId={writeTarget.opportunityId} currentArv={screen.known.arv}
+                onApproved={() => setRereadTick((t) => t + 1)} />,
+            } : undefined}
           />
 
           {/* B15-03 slice A (Captain 2026-11-03): every existing Seller Call tool, unchanged, in one collapsible
               section below the conversation. Open by default so no control or gate is hidden; collapse it to
               keep the conversation alone on screen. */}
+          {/* Captain 2026-11-30 (second layout pass): the SAME Deal tools section, placed in the conversation's grid directly below
+              the work (spanning the list and the work, with Call Notes running down the right column beside it). Rendered
+              in place until the conversation provides its slot. */}
+          {(() => { const dealToolsEl = (
           <details open className="seller-call-deal-tools" data-testid="seller-call-deal-tools">
-            <summary data-testid="seller-call-deal-tools-summary">Deal tools — readiness decision, negotiation, outcome, contract, underwriting</summary>
+            <summary data-testid="seller-call-deal-tools-summary">Deal tools</summary>
 
           {/* B8-13 / INV-68 — Offer Ready's OWN human approval/override,
               distinct from the negotiation above-Max override further
@@ -3202,6 +3797,12 @@ export default function SellerCallWorkspace() {
                       still what is holding this stale, that is said
                       explicitly rather than reusing `staleBecause` (which
                       would be empty in that case). */}
+                  {repairApprovalUnknown && readinessDecisionCurrency?.current !== false && !observedStaleThisSession ? (
+                    <div data-testid="readiness-human-action-repairs-unknown" style={{ color: "#FCD34D", marginTop: "4px" }}>
+                      {repairApprovalUnknown === "loading" ? "Checking the repair approval. This decision counts once it is confirmed."
+                        : "The repair approval could not be read, so this decision does not count yet. Reload to try again."}
+                    </div>
+                  ) : null}
                   {(readinessDecisionCurrency?.current === false || observedStaleThisSession) ? (
                     <div data-testid="readiness-human-action-stale" style={{ color: "#64748B", fontStyle: "italic", marginTop: "4px" }}>
                       STALE — no longer authorizes readiness ({readinessDecisionCurrency?.current === false
@@ -3359,8 +3960,10 @@ export default function SellerCallWorkspace() {
                   dedicated Contract Workspace; nothing above this line in
                   the existing banner is changed, removed, or recomputed. */}
               <div style={{ marginTop: "10px" }}>
+                {/* Part 4 (plan v3 G9, SellerCallWorkspace checklist link): carries `?deal=`, so the Contract Workspace opens
+                    THIS deal, also when the seller has two deals. */}
                 <Link
-                  to={`/contacts/${contactId}/contract`}
+                  to={dealBarOppId !== null ? contractWorkspaceHref(contactId, dealBarOppId) : `/contacts/${contactId}/contract`}
                   data-testid="open-contract-workspace-link"
                   style={{ fontSize: "11px", color: "#22C55E", textDecoration: "none", fontWeight: 600 }}
                 >
@@ -3392,20 +3995,16 @@ export default function SellerCallWorkspace() {
             <div style={{ fontSize: "12px", fontWeight: 700, color: "#94A3B8", marginBottom: "10px" }}>Negotiation</div>
             <div style={{ display: "flex", gap: "16px", flexWrap: "wrap", marginBottom: negotiationPosition ? "14px" : 0 }}>
               <label style={{ display: "flex", flexDirection: "column", gap: "4px", fontSize: "11px", color: "#64748B" }}>
-                Seller Position
-                <input
-                  data-testid="negotiation-seller-position-input"
-                  value={sellerPositionInput}
-                  disabled={sellerLoading}
-                  onChange={(e) => handleSellerPositionChange(e.target.value)}
-                  onBlur={(e) => { if (isLifecycleBlur(e.currentTarget)) return; saveSellerPosition(); }}
-                  onKeyDown={saveOnEnter(saveSellerPosition)}
-                  placeholder="Not yet entered"
-                  style={{
-                    background: "#0D1B3E", border: "1px solid #1E293B", borderRadius: "6px",
-                    padding: "8px 10px", color: "#E2E8F0", fontSize: "13px", width: "150px",
-                  }}
-                />
+                Seller price
+                {/* Captain walkthrough 2026-11-30: one figure everywhere -- the CONFIRMED Seller price. A seller counter is
+                    entered once, on Offer Strategy (the same draft and save as before); the initial price at Price
+                    expectations. */}
+                <span data-testid="negotiation-seller-price" style={{ fontSize: "15px", fontWeight: 700, color: "#E2E8F0" }}>{sellerPriceNow !== null ? money(sellerPriceNow) : "Not recorded yet"}</span>
+                {/* Kept as narrow as the box it replaces (150 px), so Current Offer and the fields below keep their places. */}
+                <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "4px", width: "150px" }}>
+                  <button type="button" data-testid="negotiation-go-counter" onClick={() => { conversationNav.current?.pushScroll(); document.querySelector<HTMLElement>('[data-testid="sc-activity-offer"]')?.click(); requestAnimationFrame(() => focusTestId("os-counter")); }} style={{ ...COMPACT_LINK_STYLE, whiteSpace: "normal", textAlign: "left" }}>Enter a counter (Offer Strategy)</button>
+                  {sellerPriceNow === null ? <button type="button" data-testid="negotiation-go-price" onClick={goToPriceQuestion} style={{ ...COMPACT_LINK_STYLE, whiteSpace: "normal", textAlign: "left" }}>Enter the price (Price expectations)</button> : null}
+                </span>
                 {/* Jess Gate, 2026-09-06: truthful feedback for an INVALID
                     entry, distinct from an EMPTY one -- empty renders no
                     message at all (the placeholder already says "Not yet
@@ -3416,6 +4015,12 @@ export default function SellerCallWorkspace() {
                 {sellerPositionParsed.kind === "invalid" ? (
                   <span data-testid="negotiation-seller-position-error" style={{ color: "#EF4444", fontSize: "10px" }}>
                     {sellerPositionParsed.reason}
+                  </span>
+                ) : null}
+                {/* Captain 2026-11-25: earlier Seller price figures stay visible as history. */}
+                {earlierSellerPrices(sellerPriceHist).length > 0 ? (
+                  <span data-testid="negotiation-seller-price-history" style={{ color: "#94A3B8", fontSize: "10px" }}>
+                    Earlier: {earlierSellerPrices(sellerPriceHist).map((e) => `${money(e.price)} (${new Date(e.at).toLocaleDateString("en-US", { month: "short", day: "numeric" })})`).join(", ")}
                   </span>
                 ) : null}
                 {/* Board 14-13 autosave: Seller Position saves on its own when the field is left or on Enter. */}
@@ -3466,6 +4071,9 @@ export default function SellerCallWorkspace() {
                       {checkingOffer ? "Checking…" : "Check again"}
                     </button>
                   </span>
+                ) : null}
+                {shownOfferMsg ? (
+                  <span data-testid="negotiation-current-offer-not-ready" role="alert" style={{ color: "#F59E0B", fontSize: "10px", maxWidth: "260px" }}>{shownOfferMsg}</span>
                 ) : null}
                 {offerSaves.failureFor(dealBarOppId, currentOffer) !== null ? (
                   <span data-testid="current-offer-write-error" style={{ color: "#EF4444", fontSize: "10px" }}>
@@ -3598,6 +4206,20 @@ export default function SellerCallWorkspace() {
             ) : null}
           </div>
 
+          {/* Seller Workspace Part 4 (plan v3 Finish Call): the EXISTING contact call log (CallLogControl, its own durable
+              call-log writer) and the EXISTING conversation outcome panel, together on Seller Call. Logging a call
+              (No Answer, Voicemail, ...) records the call only -- never a seller response, an outcome or an agreement;
+              Accept / Follow-Up / Pass stay in the outcome panel below. Set Callback stays on the contact page. */}
+          <section data-testid="finish-call" aria-label={FINISH_CALL_HEADING} style={{ marginTop: "8px" }}>
+          <div data-testid="finish-call-heading" style={{ fontSize: "13px", fontWeight: 700, color: "#E2E8F0" }}>{FINISH_CALL_HEADING}</div>
+          <div data-testid="finish-call-purpose" style={{ fontSize: "11px", color: "#94A3B8", marginTop: "2px" }}>{FINISH_CALL_PURPOSE}</div>
+          <CallLogControl
+            contactId={contactId}
+            notes={notes}
+            onAttempt={() => {}}
+            onNoteWritten={() => setRereadTick((t) => t + 1)}
+            onOpenCallback={() => { window.open(`/contacts/${encodeURIComponent(contactId)}`, "_blank", "noopener"); }}
+          />
           {/* B8-10 / INV-53 — bounded call outcomes. Accept, Follow-Up,
               and Pass are docs/SELLER_ACQUISITION_WORKFLOW.md's own three
               words, never a new call-status universe -- see the module
@@ -3616,9 +4238,11 @@ export default function SellerCallWorkspace() {
               {CONVERSATION_OUTCOME_SUBHEADING} {GHL_CALL_LOGGING_LINE}
             </div>
             <div style={{ fontSize: "11px", marginBottom: "10px" }}>
-              <Link data-testid="call-outcome-dial-result-pointer" to={`/contacts/${contactId}`} style={{ color: "#1EC8FF" }}>
-                {DIAL_RESULT_POINTER}
-              </Link>
+              {/* Part 4: the call log is now on this page (Finish Call, above). */}
+              <button type="button" data-testid="call-outcome-dial-result-pointer" onClick={() => { focusTestId("call-log"); }}
+                style={{ background: "none", border: "none", padding: 0, color: "#1EC8FF", fontSize: "11px", cursor: "pointer", textAlign: "left" }}>
+                {FINISH_CALL_LOG_POINTER}
+              </button>
             </div>
             {/* PR #126 stacked server PR: while this deal's offer or outcome is
                 pending or unresolved, say why here -- the server refuses any
@@ -3689,6 +4313,16 @@ export default function SellerCallWorkspace() {
                      gate -- neither reads `readiness` at all. */
                   <div data-testid="call-outcome-accept-not-ready" style={{ fontSize: "12px", color: "#F59E0B" }}>
                     This deal is not yet Offer Ready -- acceptance is unavailable until Offer Readiness reaches OFFER_READY.
+                    {aboveMaxPending && !aboveMaxPending.acknowledged ? <div data-testid="call-outcome-accept-above-max" style={{ marginTop: "4px" }}>The Current Offer is also {money(aboveMaxPending.amount)} above Max: acknowledging that does not make the deal Offer Ready.</div> : null}
+                  </div>
+                ) : aboveMaxPending && !aboveMaxPending.acknowledged ? (
+                  /* Part 3 (plan G7): an above-Max Current Offer awaiting its acknowledgement blocks Accept, and says so. */
+                  <div data-testid="call-outcome-accept-above-max" style={{ fontSize: "12px", color: "#F59E0B" }}>
+                    The Current Offer ({money(currentOffer)}) is {money(aboveMaxPending.amount)} above Max. Acknowledge the above-Max offer with a reason (Offer Strategy or the Negotiation panel) before recording acceptance.
+                  </div>
+                ) : acceptSalesReason ? (
+                  <div data-testid="call-outcome-accept-sales" style={{ fontSize: "12px", color: "#F59E0B" }}>
+                    {acceptSalesReason}
                   </div>
                 ) : (
                   <div style={{ fontSize: "12px", color: "#94A3B8", marginBottom: "8px" }}>
@@ -3698,11 +4332,11 @@ export default function SellerCallWorkspace() {
                 <button
                   data-testid="call-outcome-accept-confirm"
                   onClick={() => void handleRecordOutcome("accept")}
-                  disabled={recordingOutcome !== null || currentOffer === null || readiness?.effectiveStatus !== "OFFER_READY"}
+                  disabled={recordingOutcome !== null || !acceptNow.available}
                   style={{
                     ...COMPACT_BUTTON_STYLE, borderColor: "rgba(34,197,94,0.4)", color: "#22C55E", background: "rgba(34,197,94,0.08)",
-                    opacity: currentOffer === null || readiness?.effectiveStatus !== "OFFER_READY" ? 0.45 : 1,
-                    cursor: recordingOutcome !== null || currentOffer === null || readiness?.effectiveStatus !== "OFFER_READY" ? "not-allowed" : "pointer",
+                    opacity: !acceptNow.available ? 0.45 : 1,
+                    cursor: recordingOutcome !== null || !acceptNow.available ? "not-allowed" : "pointer",
                   }}
                 >
                   {recordingOutcome === "accept" ? <Loader2 size={12} className="animate-spin" /> : null} Confirm Accept
@@ -3784,6 +4418,7 @@ export default function SellerCallWorkspace() {
               </button>
             ) : null}
           </div>
+          </section>
 
           {/* Conversation-first hierarchy -- B8-12 / INV-55, Brad-approved
               usability correction (locked 2026-09-07). "The script guides
@@ -3911,6 +4546,42 @@ export default function SellerCallWorkspace() {
             </div>
           ) : null}
 
+          {/* Repairs approval (Jess ruling + Captain GO, 2026-11-20) -- a full-width block BEFORE the two-column grid, never a
+              grid item (inserting one shifted the grid's pairing and overflowed at 480-640px; B15-44): the deal's repair total, whether it is approved for
+              THIS deal and amount, and -- for a recorded total with no matching approval (a direct GHL entry, an older
+              save, an edited amount) -- ONE deliberate Confirm of the amount shown. */}
+          {pipeline.repairApproval ? (
+            <div data-testid="repairs-approval-panel" data-state={pipeline.repairApproval.kind}
+              style={{ padding: "16px 18px", background: "#0F172A", border: "1px solid #1E293B", borderRadius: "10px", marginTop: "16px" }}>
+              <div style={{ fontSize: "12px", fontWeight: 700, color: "#94A3B8", marginBottom: "10px" }}>Repairs</div>
+              <div data-testid="repairs-approval-status" style={{ fontSize: "13px", color: "#E2E8F0", marginBottom: pipeline.repairApproval.kind === "unconfirmed" ? "12px" : 0 }}>
+                {pipeline.repairApproval.kind === "approved" ? (
+                  <>{exactMoney(pipeline.repairApproval.amount)} <span style={{ color: "#22C55E", marginLeft: "8px" }}>✓ Approved for this deal{pipeline.repairApproval.source === "legacy_contact" ? " (contact record)" : pipeline.repairApproval.evidence?.kind === "confirmed_existing" ? " (confirmed here)" : " (Underwriting approval)"}</span></>
+                ) : pipeline.repairApproval.kind === "unconfirmed" ? (
+                  <>{exactMoney(pipeline.repairApproval.amount)} <span style={{ color: "#F59E0B", marginLeft: "8px" }}>is on this deal, not yet confirmed as approved</span></>
+                ) : pipeline.repairApproval.kind === "pending" ? (
+                  /* Bones R3 ACCEPT wording; Check again is on Underwriting only. No Confirm is offered here. */
+                  <>{pipeline.repairApproval.amount !== null ? <>{exactMoney(pipeline.repairApproval.amount)} </> : null}<span data-testid="repairs-approval-pending" data-stage={pipeline.repairApproval.stage} style={{ color: "#F59E0B", marginLeft: pipeline.repairApproval.amount !== null ? "8px" : 0 }}>{
+                    pipeline.repairApproval.stage === "saving" ? "Saving repair estimate…"
+                      : pipeline.repairApproval.stage === "verification" ? "Verification pending"
+                        : pipeline.repairApproval.stage === "review" ? "Repair save needs review. Do not retry this approval."
+                          : "Repair approval could not be verified"}</span></>
+                ) : (
+                  <span style={{ color: "#94A3B8" }}>No repair total on this deal yet -- enter Estimated Repairs in Underwriting.</span>
+                )}
+              </div>
+              {pipeline.repairApproval.kind === "unconfirmed" ? (
+                <button onClick={handleConfirmRepairsTotal} disabled={repairsConfirmBusy} data-testid="confirm-repairs-total"
+                  style={{ ...COMPACT_BUTTON_STYLE, opacity: repairsConfirmBusy ? 0.45 : 1, cursor: repairsConfirmBusy ? "not-allowed" : "pointer" }}>
+                  {repairsConfirmBusy ? <Loader2 size={12} className="animate-spin" /> : null} Confirm {exactMoney(pipeline.repairApproval.amount)} as this deal's repair total
+                </button>
+              ) : null}
+              {repairsConfirmError ? (
+                <div data-testid="repairs-confirm-error" role="alert" style={{ marginTop: "8px", fontSize: "11px", color: "#EF4444" }}>{repairsConfirmError}</div>
+              ) : null}
+            </div>
+          ) : null}
+
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px", marginTop: "16px" }}>
             <div style={{ padding: "16px 18px", background: "#0F172A", border: "1px solid #1E293B", borderRadius: "10px" }}>
               <div style={{ fontSize: "12px", fontWeight: 700, color: "#94A3B8", marginBottom: "10px" }}>Known facts</div>
@@ -3932,7 +4603,7 @@ export default function SellerCallWorkspace() {
                 <div style={{ fontSize: "12px", fontWeight: 700, color: "#94A3B8", marginBottom: "10px" }}>
                   What We Still Need / Offer Readiness
                 </div>
-                <OfferReadinessChecklist readiness={readiness} />
+                <OfferReadinessChecklist readiness={latestOutcome?.kind === "accept" ? readiness : newOfferReadiness ?? readiness} />
               </div>
             ) : null}
 
@@ -4063,31 +4734,30 @@ export default function SellerCallWorkspace() {
                 counterposition, or an explicit documented refusal -- a
                 refusal is valid evidence and must not remain UNKNOWN. */}
             <div style={{ padding: "16px 18px", background: "#0F172A", border: "1px solid #1E293B", borderRadius: "10px" }} data-testid="seller-price-position-panel">
-              <div style={{ fontSize: "12px", fontWeight: 700, color: "#94A3B8", marginBottom: "10px" }}>Seller price position</div>
+              <div style={{ fontSize: "12px", fontWeight: 700, color: "#94A3B8", marginBottom: "10px" }}>Seller price</div>
               {/* Board 14-13 autosave: the price saves when the field is left or on Enter; a refusal is its own one click.
                   A blank field writes nothing. */}
               <div style={{ fontSize: "12px", marginBottom: "8px" }} data-testid="seller-price-position-status">
-                {sellerPricePositionRecord === null ? (
+                {/* Captain walkthrough 2026-11-30: the SAME confirmed Seller price as every other display -- the latest saved
+                    entry from any source (a counter included), not only the conversation's own record. */}
+                {sellerPriceLatest === null || sellerPriceLatest.kind === "cleared" ? (
                   <span style={{ color: "#64748B" }}>Not yet recorded.</span>
                 ) : (
                   <span style={{ color: "#22C55E" }}>
-                    ✓ {sellerPricePositionRecord.kind === "price"
-                      ? `${money(sellerPricePositionRecord.price)} recorded ${new Date(sellerPricePositionRecord.at).toLocaleDateString()}`
-                      : `Documented refusal recorded ${new Date(sellerPricePositionRecord.at).toLocaleDateString()}`}
+                    ✓ {sellerPriceLatest.kind === "price"
+                      ? `${money(sellerPriceLatest.price)} saved ${new Date(sellerPriceLatest.at).toLocaleDateString()}`
+                      : `Documented refusal recorded ${new Date(sellerPriceLatest.at).toLocaleDateString()}`}
                   </span>
                 )}
+                {earlierSellerPrices(sellerPriceHist).length > 0 ? (
+                  <div data-testid="seller-price-position-history" style={{ color: "#94A3B8", fontSize: "11px", marginTop: "4px" }}>
+                    Earlier: {earlierSellerPrices(sellerPriceHist).map((e) => `${money(e.price)} (${new Date(e.at).toLocaleDateString("en-US", { month: "short", day: "numeric" })})`).join(", ")}
+                  </div>
+                ) : null}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                <input
-                  data-testid="seller-price-position-input"
-                  value={sellerPricePositionInput}
-                  disabled={sellerLoading}
-                  onChange={(e) => { setSellerPricePositionInput(e.target.value); setSellerPriceRefusalPending(false); }}
-                  onBlur={(e) => { if (isLifecycleBlur(e.currentTarget)) return; saveSellerPricePosition(); }}
-                  onKeyDown={saveOnEnter(saveSellerPricePosition)}
-                  placeholder="Seller's price"
-                  style={{ ...COMPACT_LINK_STYLE, background: "rgba(255,255,255,0.04)", cursor: "text" }}
-                />
+                {/* One line, no taller than the box it replaces, so the cards beside and below keep their places. */}
+                <button type="button" data-testid="seller-price-go-price" onClick={goToPriceQuestion} title="The seller's price is entered once, at Price expectations; a later counter on Offer Strategy." style={{ ...COMPACT_LINK_STYLE, alignSelf: "flex-start" }}>Enter at Price expectations</button>
                 <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
                   <button
                     onClick={recordSellerPriceRefused}
@@ -4159,7 +4829,7 @@ export default function SellerCallWorkspace() {
                     ? `Copies ${compsAddress} and opens PropStream, where you paste it into the property search`
                     : NO_SUBJECT_ADDRESS_REASON}
                   aria-describedby={contact && !compsAddress ? "seller-call-get-comps-reason" : undefined}
-                  style={{ ...COMPACT_BUTTON_STYLE, opacity: compsAddress ? 1 : 0.45, cursor: compsBusy || !compsAddress ? "not-allowed" : "pointer" }}
+                  style={{ ...COMPACT_BUTTON_STYLE, opacity: compsAddress ? 1 : 0.45, cursor: compsBusy || !compsAddress ? "not-allowed" : "pointer", whiteSpace: "nowrap", flexShrink: 0 }}
                 >
                   <Copy size={12} /> Get Comps
                 </button>
@@ -4201,7 +4871,12 @@ export default function SellerCallWorkspace() {
             </div>
           </div>
           </details>
+          ); return dealToolsSlot ? createPortal(dealToolsEl, dealToolsSlot) : dealToolsEl; })()}
         </>
+      ) : null}
+      {salesOpen && salesOpen.deal === dealBarOppId && contactId && (screen.state === "resolved" || screen.state === "unresolved") ? (
+        <SavedSalesDialog key={salesOpen.deal} contactId={contactId} opportunityId={salesOpen.deal} title={screen.opportunity.name}
+          returnTo={salesOpen.from} onClose={() => setSalesOpen(null)} />
       ) : null}
     </Shell>
   );

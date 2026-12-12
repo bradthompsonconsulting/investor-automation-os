@@ -55,3 +55,16 @@ export function useFocusParam(targets: Readonly<Record<string, string | { testId
     return () => { done = true; observer.disconnect(); clearTimeout(timer); };
   }, [testId, prefer, review, timeoutMs]);
 }
+
+/**
+ * Captain walkthrough 2026-11-30: focus the conversation's Seller price field (the one place the initial price is entered).
+ * Scrolls only when the field is not already on screen, so Previous returns the operator exactly where they were.
+ */
+export function focusPriceField(): boolean {
+  const el = document.querySelector<HTMLElement>('[data-testid="sc-field-price-amount"]');
+  if (!el) return false;
+  const r = el.getBoundingClientRect();
+  if (r.top < 0 || r.bottom > window.innerHeight) el.scrollIntoView({ block: "center" });
+  el.focus({ preventScroll: true });
+  return true;
+}

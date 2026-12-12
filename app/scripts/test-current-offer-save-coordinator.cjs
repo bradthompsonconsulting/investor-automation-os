@@ -207,6 +207,20 @@ function harness() {
     check('8 still locked through the note and last-touch', h.co.isLocked('A'));
     h.co.endAccept('A', null); await tick();
     check('8 the server proved every step: unlocked, nothing replayed', !h.co.isLocked('A') && h.calls.length === 2);
+    // B15-05 / INV-104: the page then calls clearUnresolved (reconcile clear). The verified amount stays recorded.
+    h.co.clearUnresolved('A'); await tick();
+    check('8 INV-104 after a proven Accept, clearUnresolved keeps the verified amount recorded (no Draft until reload)', h.co.statusFor('A', 400000) === 'recorded' && !h.co.isLocked('A'));
+    check('8 INV-104 ...while a different, unsaved amount on screen is still a draft', h.co.statusFor('A', 405000) === 'draft');
+    h.co.requestSave('A', 400000); await tick();
+    check('8 INV-104 ...and blurring the recorded amount sends nothing', h.calls.length === 2);
+  }
+  {
+    // B15-05 / INV-104: the same holds for a verified blur save followed by an outcome / timestamp-retry clear.
+    const h = harness();
+    h.co.requestSave('A', 380000); await tick();
+    h.calls[0].settle('ok'); await tick();
+    h.co.clearUnresolved('A');
+    check('8 INV-104 clearUnresolved on a deal that was never unresolved changes nothing', h.co.statusFor('A', 380000) === 'recorded');
   }
   {
     const h = harness();

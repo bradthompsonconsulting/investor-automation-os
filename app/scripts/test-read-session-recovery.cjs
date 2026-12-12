@@ -83,10 +83,32 @@ const B = 'fixtureContactB';
 const FIRST = { [A]: 'Alpha', [B]: 'Bravo' };
 const opp = (c) => `${c}-opp`;
 let db;
+let readyA = false;
+const RCFG = require(path.join(APP, 'shared/ghl-config.ts')).getConfig('test');
+const { POLICY_VALUES } = require('./harness/seller-call-offer-ready-fixture.cjs');
+const READY_ADDRESS = { address1: '123 Fixture Ln', city: 'Austin', state: 'TX', postalCode: '78701' };
+function readyNotesA() {
+  const { formatArvApprovalNote } = require(path.join(APP, 'src/lib/arv-persist.ts'));
+  const R = require(path.join(APP, 'src/lib/seller-call-readiness-carriers.ts'));
+  const o = opp(A); const n = (id, body) => ({ id: `${A}-ready-${id}`, body, dateAdded: '2026-09-30T15:00:00.000Z' });
+  return [
+    n('arv', formatArvApprovalNote({ kind: 'approved', amount: 650000, recommendedArv: 650000, revision: 1 }, { approvedAt: '2026-09-30T15:00:00.000Z', operator: 'Brad Thompson', opportunityId: o,
+      evidenceState: 'HIGH', reconciliationOutcome: 'RECOMMENDED', acceptedCompCount: 5, searchLevel: 'STANDARD',
+      source: { kind: 'PROPSTREAM_COMPARABLE_CSV', version: 'propstream-comparable-csv-v1', fileName: 'fixture-comps.csv', importedAt: '2026-09-30T14:55:00.000Z' } })),
+    n('identity', R.formatPropertyIdentityConfirmationNote({ opportunityId: o, at: '2026-09-30T15:01:00.000Z', operator: null, status: 'confirmed', address: '123 Fixture Ln, Austin, TX, 78701' })),
+    n('transaction', R.formatTransactionAssumptionsNote({ opportunityId: o, at: '2026-09-30T15:02:00.000Z', operator: null,
+      transactionStructure: { kind: 'value', value: 'Assignment of contract' }, closingPossession: { kind: 'value', value: 'Close in 30 days; vacant at closing' }, titleComplications: { kind: 'none' } })),
+    n('price', R.formatSellerPricePositionNote({ opportunityId: o, at: '2026-09-30T15:03:00.000Z', operator: null, kind: 'price', price: 425000 })),
+  ];
+}
 function resetDb() {
   const contact = (id) => ({ id, first: FIRST[id], fields: new Map(),
     notes: [{ id: `${id}-n1`, body: `Seed note for ${FIRST[id]}`, dateAdded: '2026-09-30T12:00:00.000Z' }] });
   db = { contacts: { [A]: contact(A), [B]: contact(B) }, offers: { [opp(A)]: null, [opp(B)]: null } };
+  /* Seller Workspace Part 3 (C-D3): R5 records a Current Offer, which is now saved only while the deal is OFFER READY.
+     For R5 only (readyA), deal A carries the same objective readiness evidence as seller-call-offer-ready-fixture.cjs;
+     every other scenario keeps the fixture exactly as before (their note counts are unchanged). */
+  if (readyA) db.contacts[A].notes.push(...readyNotesA());
 }
 const field = (c, id) => (c.fields.has(id) ? c.fields.get(id) : null);
 const contactRow = (c) => ({
@@ -97,9 +119,11 @@ const contactRow = (c) => ({
   callDisposition: field(c, F.callDisposition), dispositionAt: null,
 });
 const detail = (c) => ({ contact: { id: c.id, firstName: c.first, lastName: 'Fixture', phone: '+15555550100', dndSettings: {},
-  customFields: [...c.fields].map(([id, value]) => ({ id, value })) } });
+  ...(readyA && c.id === A ? READY_ADDRESS : {}),
+  customFields: [...[...c.fields].map(([id, value]) => ({ id, value })), ...(readyA && c.id === A ? [{ id: RCFG.fields.estimatedRepairs, value: 40000 }] : [])] } });
 const oppRow = (c) => ({ id: opp(c), contactId: c, contactName: FIRST[c], opportunityName: `${FIRST[c]} deal`, phone: '', email: '', stageId: 'fixture-stage',
-  customFields: db.offers[opp(c)] === null ? [] : [{ id: OFFER_FIELD, fieldValueNumber: db.offers[opp(c)] }] });
+  customFields: [...(readyA && c === A ? [{ id: RCFG.opportunityFacts.arv, fieldValueNumber: 650000 }, { id: RCFG.opportunityFields.assignmentMode, fieldValueString: 'Standard Minimum' }] : []),
+    ...(db.offers[opp(c)] === null ? [] : [{ id: OFFER_FIELD, fieldValueNumber: db.offers[opp(c)] }])] });
 const EMPTY_DIGEST = { weekStartCT: '2026-10-05', weekEndCT: '2026-10-11', thisWeekReady: [], thisWeekBusiness: [], overdue: [], noAddress: [],
   totals: { ready: 0, business: 0, overdue: 0, noAddress: 0, byMailerType: {} } };
 
@@ -147,14 +171,15 @@ function answerRead(req) {
     case 'notes': return { status: 200, body: { notes: db.contacts[req.contact].notes.slice() } };
     case 'detail': return { status: 200, body: detail(db.contacts[req.contact]) };
     case 'row': return { status: 200, body: contactRow(db.contacts[req.contact]) };
-    case 'opp-read': return { status: 200, body: { opportunity: { id: req.target, customFields: db.offers[req.target] === null ? [] : [{ id: OFFER_FIELD, fieldValue: db.offers[req.target] }] } } };
+    case 'opp-read': return { status: 200, body: { opportunity: { id: req.target, customFields: [...(readyA && req.target === opp(A) ? [{ id: RCFG.opportunityFacts.arv, fieldValue: 650000 }, { id: RCFG.opportunityFields.assignmentMode, fieldValue: 'Standard Minimum' }] : []),
+      ...(db.offers[req.target] === null ? [] : [{ id: OFFER_FIELD, fieldValue: db.offers[req.target] }])] } } };
     case 'defs': return { status: 200, body: { customFields: [] } };
     case 'folder': return { status: 200, body: { customField: { id: 'folder', name: 'Folder', position: 0 } } };
     case 'ghl-contacts': return { status: 200, body: Object.values(db.contacts).map(contactRow) };
     case 'ghl-opportunities': return { status: 200, body: { pipelineId: 'fixture-pipeline', stages: [], opportunities: [oppRow(A), oppRow(B)] } };
     case 'ghl-mailers': return { status: 200, body: EMPTY_DIGEST };
     case 'ghl-conversations': return { status: 200, body: [] };
-    case 'ghl-underwriting-policy': return { status: 200, body: { values: [] } };
+    case 'ghl-underwriting-policy': return { status: 200, body: { values: readyA ? POLICY_VALUES : [] } };
     case 'ghl-contact-conversations': return { status: 200, body: { messages: [], conversations: [] } };
     default: return { status: 404, body: { error: `fixture does not model ${req.kind}` } };
   }
@@ -449,6 +474,7 @@ async function main() {
     // ═══ R5 — the durable Current Offer barrier survives recovery ════════════
     if (want('R5')) {
     sessionMs = 3600_000;
+    readyA = true;   // Part 3 (C-D3): the Current Offer is saved only on an OFFER READY deal
     await freshApp(`/contacts/${A}/seller-call`);
     const input = () => page.getByTestId('negotiation-current-offer-input');
     await input().waitFor({ timeout: 30000 });
@@ -470,6 +496,7 @@ async function main() {
     check('R5 recovery sent no write', writes().length === offerWrites, writes().map((w) => w.op));
     check('R5 the Seller Call reads were refreshed with the new session',
       ['detail', 'ghl-opportunities', 'notes'].every((k) => readsSince(mark, (r) => r.signedIn).some((r) => r.kind === k)), readsSince(mark).map((r) => r.kind));
+    readyA = false;
     }
 
     // ═══ P1-CL — an unresolved confirmed call-log attempt owns the control (Bones, PR #131) ═
@@ -538,6 +565,7 @@ async function main() {
     // ═══ P1-BLUR — the blur from expiry/recovery never saves (Bones, PR #131) ═
     if (want('P1BLUR')) {
     sessionMs = 6000;                               // a session that expires by its own timer
+    readyA = true;   // Part 3 (C-D3): the operator's own blur saves the Current Offer only on an OFFER READY deal
     await freshApp(`/contacts/${A}/seller-call`);
     const offerInput = () => page.getByTestId('negotiation-current-offer-input');
     await offerInput().waitFor({ timeout: 30000 });
@@ -560,6 +588,7 @@ async function main() {
     check('P1BLUR the operator\'s own blur afterwards saves it, once', writes('opportunity.currentOffer').length === 1 && db.offers[opp(A)] === 395000);
     // The same rule on the Contact page's blur-to-save note.
     sessionMs = 3600_000;
+    readyA = false;
     await freshApp(`/contacts/${A}`);
     await contactLoaded('Alpha');
     const noteInput = page.getByPlaceholder('New note (any text = attempted)…');

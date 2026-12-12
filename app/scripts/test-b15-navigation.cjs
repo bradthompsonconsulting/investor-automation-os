@@ -74,7 +74,8 @@ check('F54 the route it targets exists',
 const arv = read('src/components/ArvCompsWorkspace.tsx');
 check('F44 ARV explains a missing address beside the disabled Get Comps',
   /\{!address \? \(\s*<div data-testid="arv-needs-address"/.test(arv)
-    && arv.includes('Add the property address (street, city and state) on this contact in GHL first'), true);
+    /* INV-131 selected property: the reason is the DEAL's own (missing, incomplete, conflicting, unreadable), with a way to read it again. */
+    && arv.includes('data-testid="arv-subject-stop"') && arv.includes('{dealSubject.subject.message}') && arv.includes('data-testid="arv-subject-retry"'), true);
 check('F44 Get Comps is still disabled without an address (unchanged)',
   /data-testid="arv-get-comps" disabled=\{!address \|\| handoffBusy\}/.test(arv), true);
 

@@ -31,6 +31,9 @@
  *   Q2  Seller Call, return link names Deal A, A unavailable: told, offered Deal B, never a Next action; choosing Deal B
  *       gives its own Next action
  *   Q3  nothing named: the single-deal rule is unchanged on both routes
+ *   N1  ONE Repairs position: on the confirm screen Previous goes to the property, in place (Captain 2026-11-21)
+ *   N2  ...and from the property Next offers THIS deal's confirm screen with the exact amount
+ *   N3  ...which Next returns to (live, Confirm focused); a draft typed first is kept; Previous / Next write nothing
  *   R8  switching to another seller never shows the previous seller's deal or step
  *   R9  a Seller Call step focuses its panel in place (no navigation)
  *   W1  the only writes in the run are the two the operator made (the override note; the Assignment Mode choice)
@@ -40,12 +43,16 @@
  *   override_skips_inputs | wrong_deal | drop_guard | nbq_inconsistent | return_without_deal | focus_container |
  *   old_fallback_underwriting | old_fallback_seller_call | old_fallback_helper (Bones R1: the named-but-unavailable
  *   deal silently replaced by the only other deal, on each route and in the shared rule) |
- *   focus_first_control (the first focusable control, the repair estimator's "Not asked" default, instead of the field)
+ *   d5_rounded_label (the whole-dollar formatter on the Next label: $40,000.49 named as $40,000) |
+ *   d5_total_counts (the superseded 2026-11-19 rule: a recorded total counts without approval) |
+ *   focus_first_control (the first focusable control, the repair estimator's "Not asked" default, instead of the field) |
+ *   repairs_two_positions (the confirm screen is not the Repairs position: Previous from it is disabled -- the 35afd61 x 8c3f673 gap)
  */
 'use strict';
 const path = require('node:path');
 require('./harness/ts-loader.cjs');
-const { twoStageDeals, G, OPP_A, OPP_B, O, OPP_O, V, OPP_V } = require('./harness/b15-30/two-stage-deals-fixture.cjs');
+const { twoStageDeals, G, OPP_A, OPP_B, O, OPP_O, V, OPP_V, K, OPP_K, C49, OPP_C49 } = require('./harness/b15-30/two-stage-deals-fixture.cjs');
+const LEDGER = require(require('node:path').resolve(__dirname, '..', 'src/lib/repair-approval-ledger.ts'));
 const { createBarrierFixture } = require('./harness/current-offer-barrier-fixture.cjs');
 const APP = path.resolve(__dirname, '..');
 const { latestReadinessHumanActionForOpportunity } = require(path.join(APP, 'src/lib/seller-call-readiness-carriers.ts'));
@@ -60,25 +67,36 @@ const UW = '/src/pages/UnderwritingWorkspace.tsx';
 const REQ = '/src/lib/requested-deal.ts';
 const OLD_FALLBACK = 'const selected: SelectedOpportunity | null = candidates.length === 1 ? candidates[0] : chosenId === null ? null : candidates.find((c) => c.id === chosenId) ?? null;';
 const MUTATIONS = {
-  override_skips_inputs: [[MODEL, 'const next = DEAL_STEP_ORDER.find((id) => !isDone[id])!;', 'const next = r.humanAction.kind === "overridden" ? "offer_review" : DEAL_STEP_ORDER.find((id) => !isDone[id])!;']],
+  /* CAP-073 S10: the correction reverted -- the suggested action records a plain jump again (Previous lands on a heading). */
+  suggested_plain_jump: [[PAGE, 'onJump: () => { conversationNav.current?.pushScroll("suggested"); },', 'onJump: () => { conversationNav.current?.pushScroll(); },']],
+  override_skips_inputs: [[MODEL, 'const first = DEAL_STEP_ORDER.find((id) => !isDone[id])!;', 'const first = r.humanAction.kind === "overridden" ? "offer_review" : DEAL_STEP_ORDER.find((id) => !isDone[id])!;']],
   wrong_deal: [[PAGE, '    const opp = opps.find((o) => o.id === selected.id);\n    if (!opp) return null;\n    try {\n      const v = parseOpportunityValues', '    const opp = opps[0];\n    if (!opp) return null;\n    try {\n      const v = parseOpportunityValues']],
   drop_guard: [[PAGE, '    readiness: writeTarget !== null && !sellerLoading ? readiness : null,\n    economics: writeTarget !== null && !sellerLoading ? board8 : null,', '    readiness,\n    economics: board8,'],
-    [PAGE, '      : writeTarget === null || sellerLoading || selectedDealFields === null ? "loading" : "ready",', '      : selectedDealFields === null ? "loading" : "ready",']],
+    [PAGE, '      : writeTarget === null || sellerLoading || selectedDealFields === null ? "loading" : "ready",', '      : selectedDealFields === null ? "loading" : "ready",'],
+    /* D5 added a guarded input (the repairs approval state); "drop the guard" drops it too. */
+    [PAGE, 'dealRepairs: writeTarget !== null && !sellerLoading && pipeline.repairApproval ? pipeline.repairApproval.kind : null,', 'dealRepairs: pipeline.repairApproval ? pipeline.repairApproval.kind : null,']],
   nbq_inconsistent: [[PAGE, ') : nextBestQuestion.kind === "offer_ready" && openStepInstruction(nextStep) !== null ? (', ') : nextBestQuestion.kind === "offer_ready" && false ? (']],
-  return_without_deal: [[PANEL, 'to={`/contacts/${encodeURIComponent(contactId)}/seller-call?deal=${encodeURIComponent(dealId)}`}>', 'to={`/contacts/${encodeURIComponent(contactId)}/seller-call`}>']],
-  focus_container: [[FOCUS, 'const control = preferred ?? (el.matches(FOCUSABLE) ? el : el.querySelector<HTMLElement>(FOCUSABLE));', 'const control = null as HTMLElement | null;']],
+  /* Re-anchored (Bones REVISE 2026-11-21) on the code since 35afd61: the return link now also carries `&step=` for a
+     review; the mutation drops ONLY the deal and keeps the review parameter well formed. */
+  return_without_deal: [[PANEL, '/seller-call?deal=${encodeURIComponent(dealId)}${reviewStep ? `&step=', '/seller-call${reviewStep ? `?step=']],
+  /* Re-anchored (Bones REVISE 2026-11-21): the LIVE (non-review) branch of focusTestId since 35afd61; review focus is
+     covered by test-b15-30-guided-navigation.cjs (review_focuses_button / review_focuses_checkbox). */
+  focus_container: [[FOCUS, '    : preferred ?? (el.matches(FOCUSABLE) ? el : el.querySelector<HTMLElement>(FOCUSABLE));', '    : null;']],
   old_fallback_underwriting: [[UW, 'const selected: SelectedOpportunity | null = requestedDeal.selected;', OLD_FALLBACK]],
   old_fallback_seller_call: [[PAGE, 'const selected: SelectedOpportunity | null = requestedDeal.selected;', OLD_FALLBACK]],
   old_fallback_helper: [[REQ, 'if (requestedId === null || chosenId !== requestedId) return', 'if (true) return']],
-  focus_first_control: [[FOCUS, 'const control = preferred ?? (el.matches(FOCUSABLE)', 'const control = (el.matches(FOCUSABLE)']],
+  d5_total_counts: [[PAGE, 'dealRepairs: writeTarget !== null && !sellerLoading && pipeline.repairApproval ? pipeline.repairApproval.kind : null,', 'dealRepairs: writeTarget !== null && !sellerLoading && pipeline.repairApproval ? (pipeline.repairApproval.kind === "unconfirmed" ? "approved" : pipeline.repairApproval.kind) : null,']],
+  d5_rounded_label: [[PAGE, '? exactMoney(pipeline.repairApproval.amount) : null,   // the exact amount, as Confirm shows it', '? money(pipeline.repairApproval.amount) : null,']],
+  repairs_two_positions: [[MODEL, 'const navPosition = (id: DealStepId): DealStepId => (id === "confirm_repairs" ? "repairs" : id);', 'const navPosition = (id: DealStepId): DealStepId => id;']],
+  focus_first_control: [[FOCUS, '    : preferred ?? (el.matches(FOCUSABLE)', '    : (el.matches(FOCUSABLE)']],   // re-anchored, live branch (Bones REVISE 2026-11-21)
 };
 const MUTATION = process.env.B1530_MUTATION || '';
 if (MUTATION && !MUTATIONS[MUTATION]) { console.error(`FAIL  unknown mutation ${MUTATION}`); process.exit(2); }
-{ const fs = require('node:fs'); for (const [file, from] of MUTATIONS[MUTATION] || []) { const t = fs.readFileSync(path.join(APP, file), 'utf8').replace(/\r\n/g, '\n'); if (t.split(from).length !== 2) { console.error(`FAIL  mutation ${MUTATION}: anchor not found exactly once in ${file}`); process.exit(2); } } }
+{ const fs = require('node:fs'); for (const [file, from] of MUTATIONS[MUTATION] || []) { const t = fs.readFileSync(path.join(APP, file), 'utf8').replace(/\r\n/g, '\n'); if (t.split(from).length !== 2) { console.error(`FAIL  mutation ${MUTATION}: STALE ANCHOR, found ${t.split(from).length - 1} times in ${file} (needs exactly 1) -- exit 2 is NOT a negative-control result`); process.exit(2); } } }
 
 let checks = 0, failures = 0;
 function check(name, ok, detail) { checks += 1; if (!ok) failures += 1; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || detail === undefined ? '' : ` -- ${JSON.stringify(detail).slice(0, 600)}`}`); }
-const FLOOR = 26;
+const FLOOR = 33;
 const SHOTS = process.env.B1530_SHOTS || '';   // optional: a folder for 1440x900 screenshots (evidence only)
 const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}.png`) }).catch(() => {}); };
 const watchdog = setTimeout(() => { console.error('FAIL  did not finish within 10 minutes'); process.exit(1); }, 10 * 60_000);
@@ -92,7 +110,7 @@ function classify(url, method, post) {
     if ((m = p.match(/^\/contacts\/([^/?]+)$/))) return { kind: 'detail', contact: m[1] };
     if ((m = p.match(/^\/opportunities\/([^/?]+)$/))) return { kind: 'opp-read', target: m[1] };
     if (/\/customFields\/[^/]+$/.test(p)) return { kind: 'folder' };
-    if (/\/customFields$/.test(p)) return { kind: 'defs' };
+    if (/\/customFields(\?model=opportunity)?$/.test(p)) return { kind: 'defs' };
     return { kind: 'proxy-other', path: p };
   }
   if (fn === 'ghl-contact') return { kind: 'row', contact: u.searchParams.get('id') };
@@ -340,6 +358,72 @@ async function main() {
       q5u.editor && !q5u.chooser && q5u.names && q5s && q5s.deal === OPP_B && !q5c, { q5u, q5s, q5c });
     fx.state.gone.delete(OPP_A);
 
+    // D5 (Captain, 2026-11-20) -- $40,000 recorded on the deal with no matching approval: confirm the displayed amount
+    await start(K);
+    const k0 = await settled(OPP_K);
+    check('D5 recorded $40,000 without a matching approval: "Next: confirm the $40,000 repair total (Seller Call)"',
+      k0 && k0.step === 'confirm_repairs' && k0.label === 'Next: confirm the $40,000 repair total (Seller Call)' && /not yet confirmed as approved/.test(k0.reason || ''), k0);
+    /* N1-N3 restated for the Captain's second walkthrough (2026-11-25): the header Previous no longer walks the guided step
+       order or opens a review position -- it returns to where the operator came from (the conversation's shared back
+       history), and is disabled while there is nothing to go back to. The suggested next action is labelled separately
+       ("Suggested next step") and unchanged. Replaces the 2026-11-21 N1 (Previous -> "Reviewing the property"), N2 (Next
+       from the property review offers the Repairs screen) and N3 (Next returns from the review to the live confirm screen). */
+    const writesN = log.filter((x) => x.method !== 'GET').length;
+    const pathN = await page.evaluate(() => location.pathname + location.search);
+    await page.getByTestId('sc-call-notes').fill('Repairs position draft');
+    const headerN = () => page.evaluate(() => { const e = document.querySelector('[data-testid="deal-next-step"]'); const b = document.querySelector('[data-testid="deal-previous-step-go"]'); const m = document.querySelector('main');
+      return { path: location.pathname + location.search, prevDisabled: b ? b.disabled : null, tag: e?.querySelector('span')?.textContent.trim() ?? null, reviewing: e?.getAttribute('data-reviewing') ?? null,
+        step: e?.getAttribute('data-step') ?? null, forward: e?.querySelector('[data-testid="deal-next-step-go"]')?.textContent.trim() ?? null, scrollTop: m ? Math.round(m.scrollTop) : null,
+        focused: document.activeElement?.getAttribute('data-testid') ?? null, notes: document.querySelector('[data-testid="sc-call-notes"]')?.value ?? null }; });
+    const n1 = await headerN();
+    check('N1 on open, with nowhere to go back to, the header Previous is disabled; the suggested next action is labelled "Suggested next step" and names THIS deal\'s Repairs screen',
+      n1.prevDisabled === true && n1.tag === 'Suggested next step' && n1.reviewing === '' && n1.step === 'confirm_repairs' && n1.forward === 'Next: confirm the $40,000 repair total (Seller Call)', n1);
+    await page.getByTestId('deal-next-step-go').click();
+    await page.waitForTimeout(600);
+    const n2 = await headerN();
+    check('N2 the suggested action jumps in place to the confirm screen ("Confirm $40,000 …" focused), and the header Previous is now enabled (it remembered where the operator was)',
+      n2.path === pathN && n2.focused === 'confirm-repairs-total' && n2.prevDisabled === false && n2.reviewing === '', n2);
+    await page.getByTestId('deal-previous-step-go').click({ timeout: 4000 }).catch(() => {});
+    await page.waitForTimeout(600);
+    const n3 = await headerN();
+    check('N3 the header Previous returns to where the operator was before the jump (same scroll position), opens no review position, keeps the suggested action and the draft, and nothing was written',
+      n3.path === pathN && n3.scrollTop === n1.scrollTop && n3.reviewing === '' && n3.tag === 'Suggested next step' && n3.step === 'confirm_repairs'
+        && n3.forward === 'Next: confirm the $40,000 repair total (Seller Call)' && n3.prevDisabled === true && n3.notes === 'Repairs position draft'
+        && log.filter((x) => x.method !== 'GET').length === writesN, { n1, n3, writes: log.filter((x) => x.method !== 'GET').length - writesN });
+    await page.getByTestId('sc-call-notes').fill('');
+    const before5 = await page.evaluate(() => location.pathname + location.search);
+    await page.getByTestId('deal-next-step-go').click();
+    await page.waitForTimeout(600);
+    const k1 = await page.evaluate(() => { const el = document.querySelector('[data-testid="repairs-approval-panel"]'); const a = document.activeElement;
+      return { path: location.pathname + location.search, applied: el?.getAttribute('data-focus-applied') ?? null, focused: a?.getAttribute('data-testid') ?? null, text: a ? a.textContent.trim() : null }; });
+    check('D5 Next focuses the "Confirm $40,000" button in the Repairs panel, in place (no navigation)',
+      k1.path === before5 && k1.applied === 'true' && k1.focused === 'confirm-repairs-total' && k1.text === "Confirm $40,000 as this deal's repair total", k1);
+    const kNotes = fx.state.notes[K].length;
+    await page.keyboard.press('Enter');
+    const t5 = Date.now(); let k2 = await panel();
+    while (Date.now() - t5 < 15000 && (!k2 || k2.step === 'confirm_repairs' || k2.step === 'checking')) { await page.waitForTimeout(150); k2 = await panel(); }
+    const added = fx.state.notes[K].slice(kNotes).map((n) => LEDGER.parseRepairApprovalNote(n.body));
+    check('D5 Enter on the focused Confirm writes ONE repairs approval note (this deal, $40,000, confirmed_existing); the Next then advances past repairs (offer review)',
+      added.length === 1 && added[0] && added[0].opportunityId === OPP_K && added[0].amount === 40000 && added[0].kind === 'confirmed_existing' && k2 && k2.deal === OPP_K && k2.step === 'offer_review',
+      { added, k2 });
+
+    // D5 cents (Bones REVISE 2026-11-20): the Next label, Confirm and the record name the SAME exact amount
+    await start(C49);
+    const c0 = await settled(OPP_C49);
+    await page.getByTestId('deal-next-step-go').click();
+    await page.waitForTimeout(600);
+    const cFocused = await page.evaluate(() => { const a = document.activeElement; return { id: a?.getAttribute('data-testid') ?? null, text: a ? a.textContent.trim() : null }; });
+    const cNotes = fx.state.notes[C49].length;
+    await page.keyboard.press('Enter');
+    const tc = Date.now(); let c2 = await panel();
+    while (Date.now() - tc < 15000 && (!c2 || c2.step === 'confirm_repairs' || c2.step === 'checking')) { await page.waitForTimeout(150); c2 = await panel(); }
+    const cAdded = fx.state.notes[C49].slice(cNotes).map((n) => LEDGER.parseRepairApprovalNote(n.body));
+    check('D5 cents: "Next: confirm the $40,000.49 repair total (Seller Call)", Next focuses "Confirm $40,000.49 …", the one note records 40000.49, then Next advances',
+      c0 && c0.label === 'Next: confirm the $40,000.49 repair total (Seller Call)' && /\$40,000\.49 in repairs/.test(c0.reason || '')
+        && cFocused.id === 'confirm-repairs-total' && cFocused.text === "Confirm $40,000.49 as this deal's repair total"
+        && cAdded.length === 1 && cAdded[0] && cAdded[0].amount === 40000.49 && cAdded[0].opportunityId === OPP_C49 && c2 && c2.step === 'offer_review',
+      { c0, cFocused, cAdded, c2 });
+
     // R8 -- another seller
     await start();
     await choose('Deal A', OPP_A);
@@ -363,8 +447,8 @@ async function main() {
 
     // W
     const nonGet = log.filter((x) => x.method !== 'GET');
-    check('W1 the only writes in the run are the two the operator made: the override note and the Assignment Mode choice (the guidance writes nothing)',
-      nonGet.length === 2 && nonGet.filter((x) => x.kind === 'write' && x.op === 'note.create').length === 1 && nonGet.filter((x) => x.kind === 'write' && x.op === 'opportunity.assignmentMode').length === 1,
+    check('W1 the only writes in the run are the four the operator made: the override note, the Assignment Mode choice and the two D5 repairs Confirms (the guidance writes nothing)',
+      nonGet.length === 4 && nonGet.filter((x) => x.kind === 'write' && x.op === 'note.create').length === 3 && nonGet.filter((x) => x.kind === 'write' && x.op === 'opportunity.assignmentMode').length === 1,
       nonGet.map((x) => `${x.method} ${x.kind} ${x.op || ''}`));
     check('W2 nothing left the machine; every request modelled; no page errors', foreign.length === 0 && unmodelled.length === 0 && pageErrors.length === 0, { foreign: foreign.slice(0, 3), unmodelled: [...new Set(unmodelled)], pageErrors: pageErrors.slice(0, 3) });
   } catch (e) { check(`run completed (${String(e && e.message).split('\n')[0]})`, false); }

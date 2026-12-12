@@ -18,7 +18,7 @@ import {
   buildDealCalculatorInputs, parseNonNegativeAmountInput, DEFAULT_ASSIGNMENT_MODE,
   type DealCalculatorAssignment,
 } from "../lib/deal-calculator-inputs";
-import { buildDealCalculatorBarCells, buildSpreadStatus, type DealCalcBarCell, type SpreadStatus } from "../lib/deal-calculator-bar";
+import { buildDealCalculatorBarCells, buildSpreadStatus, SPREAD_STATUS_COLOR, type DealCalcBarCell } from "../lib/deal-calculator-bar";
 import type { RepairCompleteness } from "../lib/provisional-repairs";
 import { parseAcquisitionPriceInput } from "../lib/seller-call-negotiation";
 import {
@@ -36,7 +36,7 @@ import { appWriteIdentity, subscribeAppWriteSession } from "../lib/app-write-ses
 import { draftOperator as sharedDraftOperator } from "../lib/contact-drafts";
 import type { OpportunityRow } from "../lib/ghl";
 import {
-  FIELDS as DRAFT_FIELDS, NO_GHL, assess, canResolve, keepMine, openStore, parseRepairItems, recordEdit,
+  FIELDS as DRAFT_FIELDS, KEPT_FIELDS, NO_GHL, draftKey, assess, canResolve, keepMine, openStore, parseRepairItems, recordEdit,
   seedEvidence, serializeRepairItems, useGhl as discardForGhl, withoutField,
   type Draft, type DraftField, type DraftIdentity, type FieldState, type GhlNow,
 } from "../lib/calculator-drafts";
@@ -213,14 +213,8 @@ function policyRow(
   );
 }
 
-/* B15-26: one color per spread status, always paired with the status text. */
-const SPREAD_STATUS_COLOR: Record<SpreadStatus["kind"], string> = {
-  negative: "#EF4444",
-  short: "#F59E0B",
-  meets: "#22C55E",
-  neutral: "#64748B",
-  provisional: "#F59E0B",
-};
+/* B15-26: one color per spread status, always paired with the status text
+   (SPREAD_STATUS_COLOR, shared with Seller Call from lib/deal-calculator-bar). */
 
 function BarCellView({ cell, valueColor }: { cell: DealCalcBarCell; valueColor?: string }) {
   return (
@@ -487,6 +481,11 @@ export default function DealCalculator() {
   const [ghlNow, setGhlNow] = useState<GhlNow>(NO_GHL);
   const [persist, setPersist] = useState<null | "save-failed" | "remove-failed">(null);
   const [restoreNote, setRestoreNote] = useState<string | null>(null);
+  /* Seller Workspace Part 3 (Bones REVISE on 4595e11): older drafts whose private Considering Offer could not be verified
+     as erased from this browser, by draft key. Cleared for a key only when a later save or removal of that record is
+     confirmed by readback (the record then holds no private figure). Never holds or shows the amount. */
+  const privateRetained = useRef(new Set<string>());
+  const [privateNote, setPrivateNote] = useState<null | "erased" | "retained">(null);
   const [deals, setDeals] = useState<OpportunityRow[] | null>(null);
   const [selectedDealId, setSelectedDealId] = useState<string | null>(null);
   const [contactGhl, setContactGhl] = useState<GhlNow>(NO_GHL);
@@ -537,8 +536,9 @@ export default function DealCalculator() {
   function commitDraft(next: Draft | null, where: DraftIdentity | null = context) {
     setDraft(next);
     if (!where) return;
-    if (next) setPersist(store.save(next) ? null : "save-failed");
-    else setPersist(store.remove(where) ? null : "remove-failed");
+    const ok = next ? store.save(next) : store.remove(where);
+    setPersist(ok ? null : next ? "save-failed" : "remove-failed");
+    if (ok && privateRetained.current.delete(draftKey(where))) setPrivateNote(privateRetained.current.size ? "retained" : "erased");
   }
   /**
    * Moves the screen to a draft context. A kept draft there is restored exactly (fields it does not hold
@@ -553,6 +553,8 @@ export default function DealCalculator() {
     opts: { carry?: boolean; overrides?: Partial<Record<DraftField, string>> } = {},
   ): { values: Record<DraftField, string>; kept: Set<DraftField> } {
     const loaded = store.load(id);
+    if (loaded.ok && loaded.privateFigure === "retained") privateRetained.current.add(draftKey(id));
+    setPrivateNote(privateRetained.current.size ? "retained" : loaded.ok && loaded.privateFigure === "erased" ? "erased" : null);
     const carry = opts.carry ?? (!context || context.kind === "scratch");
     const overrides = opts.overrides ?? {};
     const kept = new Set(Object.keys(overrides) as DraftField[]);
@@ -663,7 +665,8 @@ export default function DealCalculator() {
     const snap = snapshot();
     let next = draft;
     let changed = false;
-    for (const f of DRAFT_FIELDS) {
+    /* Seller Workspace Part 3: the Considering Offer is private to the open calculator -- never kept in a draft. */
+    for (const f of KEPT_FIELDS) {
       const kept = next ? next.fields[f] : undefined;
       if (kept && kept.value === snap[f]) continue;
       const atBaseline = snap[f] === baselineFor(f, ghlNow);
@@ -900,13 +903,22 @@ export default function DealCalculator() {
               : "Figures you change here are kept in this browser only. Not saved to GHL."}
           </div>
           {restoreNote ? <div data-testid="deal-calc-draft-restored" style={{ fontSize: "11px", color: "#94A3B8", marginTop: "2px" }}>{restoreNote}</div> : null}
+          {privateNote === "retained" ? (
+            <div data-testid="deal-calc-private-retained" role="alert" style={{ fontSize: "11px", color: "#F87171", fontWeight: 600, marginTop: "2px" }}>
+              A private Considering Offer from an older draft could not be removed from this browser&apos;s storage and may still be kept here. It is not shown on this screen and is never saved to GHL.
+            </div>
+          ) : privateNote === "erased" ? (
+            <div data-testid="deal-calc-private-erased" style={{ fontSize: "11px", color: "#94A3B8", marginTop: "2px" }}>
+              A private Considering Offer kept by an older draft was removed from this browser.
+            </div>
+          ) : null}
         </div>
         <button data-testid="deal-calc-clear" onClick={handleClear} style={{ ...COMPACT_BUTTON_STYLE }}>
           <RotateCcw size={12} /> Clear
         </button>
       </div>
 
-      {/* Primary bar -- ARV | Repairs | Test Price | Target | Max | Spread. */}
+      {/* Primary bar -- ARV | Repairs | Considering Offer | Target | Max | Spread. */}
       <div
         data-testid="deal-calc-primary-bar"
         style={{
@@ -1047,7 +1059,7 @@ export default function DealCalculator() {
                 <RotateCcw size={11} /> Clear repairs
               </button>
               <div style={{ fontSize: "10px", color: "#475569" }}>
-                Clear repairs returns to the known-only $0 and keeps ARV, Test Price and the Miscellaneous description.
+                Clear repairs returns to the known-only $0 and keeps ARV, Considering Offer and the Miscellaneous description.
               </div>
               {draftStatus("repairItems")}
             </div>
@@ -1056,7 +1068,7 @@ export default function DealCalculator() {
         </div>
 
         <div style={PANEL_STYLE}>
-          <div style={{ fontSize: "12px", fontWeight: 700, color: "#94A3B8", marginBottom: "10px" }}>Test Price</div>
+          <div style={{ fontSize: "12px", fontWeight: 700, color: "#94A3B8", marginBottom: "10px" }}>Considering Offer</div>
           <input
             data-testid="deal-calc-test-price-input"
             value={testPriceInput}
@@ -1067,9 +1079,11 @@ export default function DealCalculator() {
           {testPriceParsed.kind === "invalid" ? (
             <div data-testid="deal-calc-test-price-error" style={{ color: "#EF4444", fontSize: "10px", marginTop: "4px" }}>{testPriceParsed.reason}</div>
           ) : null}
-          {draftStatus("testPrice")}
           <div style={{ fontSize: "10px", color: "#475569", marginTop: "6px" }}>
             Operator-entered only -- IAOS never sets or defaults this.
+          </div>
+          <div data-testid="deal-calc-considering-offer-private" style={{ fontSize: "10px", color: "#475569", marginTop: "4px" }}>
+            Private: updates this preview. Never recorded as the Current Offer or added to offer history.
           </div>
         </div>
       </div>
@@ -1195,8 +1209,8 @@ export default function DealCalculator() {
                 : `${policyValues.length} Custom Value(s) read from GHL; any not configured resolve from IAOS Starter defaults.`}
             </div>
             <div style={{ fontSize: "12px", color: "#94A3B8", lineHeight: 1.8 }} data-testid="deal-calc-investor-policy">
-              {policyRow("Selling Cost %", parsedPolicy.sellingCostPct, IAOS_STARTERS.sellingCostPct, pct)}
-              {policyRow("Closing Cost", parsedPolicy.closingCost, IAOS_STARTERS.closingCost, money)}
+              {policyRow("End-Buyer Selling Cost %", parsedPolicy.sellingCostPct, IAOS_STARTERS.sellingCostPct, pct)}
+              {policyRow("End-Buyer Closing Cost", parsedPolicy.closingCost, IAOS_STARTERS.closingCost, money)}
               {policyRow("Monthly Carry", parsedPolicy.monthlyCarry, IAOS_STARTERS.monthlyCarry, money)}
               {policyRow("Hold Months", parsedPolicy.holdMonths, IAOS_STARTERS.holdMonths, (n) => String(n))}
               {policyRow("Buyer Profit %", parsedPolicy.buyerProfitPct, IAOS_STARTERS.buyerProfitPct, pct)}

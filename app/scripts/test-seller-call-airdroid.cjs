@@ -70,6 +70,7 @@ const { getConfig } = require(path.join(APP, 'shared/ghl-config.ts'));
 const F = getConfig('test').fields;
 const { createBarrierFixture } = require('./harness/current-offer-barrier-fixture.cjs');
 const { parseOutcomeNote } = require(path.join(APP, 'src/lib/seller-call-outcome.ts'));
+const { formatSellerPricePositionNote } = require(path.join(APP, 'src/lib/seller-call-readiness-carriers.ts'));
 
 /**
  * Taken from the finished file, never back-filled from a passing run: 28 single probe()/check()
@@ -149,7 +150,10 @@ function eligibilityAnswer(id, plan) {
 }
 function resetDb() {
   db = Object.fromEntries(Object.entries(PEOPLE).map(([id, [first]]) => [id,
-    { id, first, dnd: {}, fields: new Map(), notes: [{ id: `${id}-n1`, body: `Seed note for ${first}`, dateAdded: '2026-09-30T12:00:00.000Z' }] }]));
+    { id, first, dnd: {}, fields: new Map(), notes: [{ id: `${id}-n1`, body: `Seed note for ${first}`, dateAdded: '2026-09-30T12:00:00.000Z' },
+      /* Captain walkthrough 2026-11-30: the initial Seller price is entered once, at Price expectations; the Seller Position
+         (counter) drafted here is entered on Offer Strategy once a price is on record. Each deal starts with one. */
+      { id: `${id}-n0`, body: formatSellerPricePositionNote({ opportunityId: `${id}-opp`, at: '2026-09-29T12:00:00.000Z', operator: null, kind: 'price', price: 200000 }), dateAdded: '2026-09-29T12:00:00.000Z' }] }]));
   slow = {};
 }
 const field = (c, id) => (c.fields.has(id) ? c.fields.get(id) : null);
@@ -370,9 +374,17 @@ async function main() {
   /** The independent drafts Seller Call actually has (no free-text notes composer exists). */
   const structureInput = (page) => page.getByPlaceholder('Transaction structure');
   /** Board 14-13 autosave: leaving each draft saves it; wait until both show Saved, so later baselines are exact. */
+  /* Captain walkthrough 2026-11-30: the Seller Position (counter) is entered on Offer Strategy -- the same draft, autosave
+     and status line (in Negotiation) as the removed Negotiation box. Bringing it on screen is navigation only. */
+  const counter = (page) => page.getByTestId('os-counter');
+  const openOffer = async (page) => {
+    if (!(await counter(page).isVisible())) await page.getByTestId('sc-activity-offer').click({ timeout: 60000 });
+    await counter(page).waitFor({ state: 'visible', timeout: 60000 });
+  };
   const fillDrafts = async (page) => {
-    await page.getByTestId('negotiation-seller-position-input').fill(SELLER_POSITION_DRAFT);
-    await page.getByTestId('negotiation-seller-position-input').press('Tab');
+    await openOffer(page);
+    await counter(page).fill(SELLER_POSITION_DRAFT);
+    await counter(page).press('Tab');
     await structureInput(page).fill(STRUCTURE_DRAFT);
     await structureInput(page).press('Tab');
     const saved = async (id) => (await page.getByTestId(id).getAttribute('data-state')) === 'saved';
@@ -380,7 +392,7 @@ async function main() {
   };
   /** Autosave ledger notes (Seller Position, Transaction assumptions, Seller price position), as opposed to deliberate writes. */
   const isAutosaveNote = (w) => w.op === 'note.create' && /^IAOS (?:SELLER POSITION|TRANSACTION ASSUMPTIONS|SELLER PRICE POSITION) — /.test(w.args?.body || '');
-  const drafts = async (page) => ({ sellerPosition: await page.getByTestId('negotiation-seller-position-input').inputValue(), structure: await structureInput(page).inputValue() });
+  const drafts = async (page) => ({ sellerPosition: await counter(page).inputValue(), structure: await structureInput(page).inputValue() });
   const DRAFTS = { sellerPosition: SELLER_POSITION_DRAFT, structure: STRUCTURE_DRAFT };
 
   try {
@@ -717,7 +729,8 @@ async function main() {
       const panel = document.querySelector('[data-testid="full-script-drawer"]');
       const shellMain = document.querySelector('.seller-call-shell__main');
       const els = [['call-with-airdroid', document.querySelector('[data-testid="call-with-airdroid"]')],
-        ['negotiation-seller-position-input', document.querySelector('[data-testid="negotiation-seller-position-input"]')],
+        /* Captain 2026-11-30: the Negotiation panel's remaining input (Current Offer), where the removed Seller price box stood. */
+        ['negotiation-current-offer-input', document.querySelector('[data-testid="negotiation-current-offer-input"]')],
         ['transaction-structure', document.querySelector('[placeholder="Transaction structure"]')],
         ['call-outcome-pass-reason', document.querySelector('[data-testid="call-outcome-pass-reason"]')],
         ['view-full-script', document.querySelector('[data-testid="view-full-script"]')]];
@@ -747,7 +760,7 @@ async function main() {
       return { seen: [...seen].sort(), clear: [...clear].sort(), underOwnStickyBar, conflicts: conflicts.slice(0, 8), conflictCount: conflicts.length, position: getComputedStyle(panel).position,
         sideBySide: p.left >= m.right, stackedAbove: p.bottom <= m.top, scrollHeight: main.scrollHeight, clientHeight: main.clientHeight };
     };
-    const ALL_CONTROLS = ['call-outcome-pass-reason', 'call-with-airdroid', 'negotiation-seller-position-input', 'transaction-structure', 'view-full-script'];
+    const ALL_CONTROLS = ['call-outcome-pass-reason', 'call-with-airdroid', 'negotiation-current-offer-input', 'transaction-structure', 'view-full-script'];
     const hitOk = (page, testid) => page.evaluate((id) => {
       const el = document.querySelector(`[data-testid="${id}"]`); const r = el.getBoundingClientRect();
       const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
@@ -776,7 +789,8 @@ async function main() {
         await page.getByTestId('call-with-airdroid').click({ timeout: 3000 });
         const clickCalls = await mockCalls(page);
         // Edit answers with the script open.
-        const sp = page.getByTestId('negotiation-seller-position-input');
+        await openOffer(page);
+        const sp = counter(page);
         await sp.click({ timeout: 3000 }); await page.keyboard.press('End'); await page.keyboard.type('1');
         const spTyped = await sp.inputValue();
         await sp.fill(SELLER_POSITION_DRAFT);
@@ -823,7 +837,8 @@ async function main() {
     // it unchanged writes nothing more; the outcome still records it; a fresh load restores it.
     {
       const { context, page, popups } = await workspace(A);
-      const sp = page.getByTestId('negotiation-seller-position-input');
+      await openOffer(page);
+      const sp = counter(page);
       await probe('Seller Position: a real number Entered is saved once in its own ledger and shows Saved; leaving it unchanged writes nothing more; recording Pass still writes it in the outcome record; a reload restores it', async () => {
         const logBefore = log.length;
         await sp.fill(SELLER_POSITION_DRAFT);
@@ -843,6 +858,7 @@ async function main() {
         await page.waitForFunction(() => typeof window.__iaosNavigate === 'function', null, { timeout: 60000 });
         await page.evaluate((to) => window.__iaosNavigate(to), `/contacts/${A}/seller-call`);
         await page.getByTestId('call-outcome-pass-toggle').waitFor({ timeout: 60000 });
+        await openOffer(page).catch(() => {});   // Captain 2026-11-30: the counter is on Offer Strategy
         await until(page, async () => (await sp.inputValue()) !== '', 'Seller Position restored', 8000).catch(() => {});
         const restored = await sp.inputValue();
         const ok = same(sentWhileEditing, [`note.create:IAOS SELLER POSITION — iaos-seller-position-v1:Seller Position: ${SELLER_POSITION_DRAFT}`]) && hint === 'saved'

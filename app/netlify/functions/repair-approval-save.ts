@@ -15,7 +15,8 @@
  *   configuration gate (test only, provisioned approval field, authority
  *     credentials) -> 503 not_sent; never a fallback write
  *   request shape, answers shape -> 400
- *   server recompute: incomplete -> 422 not_sent (never admitted)
+ *   server recompute: not approvable -> 422 not_sent (never admitted); untouched "Not asked" rows alone are approvable
+ *     (Captain 2026-11-21) and are admitted with complete: false
  *   runtime budget missing or invalid -> 503 not_sent runtime_budget_unavailable;
  *     claim floor not met -> 503 not_sent deadline_before_start (both before
  *     any provider I/O)
@@ -48,14 +49,14 @@
  */
 import { connectLambda } from "@netlify/blobs";
 import { getConfig } from "../../shared/ghl-config";
-import { REPAIR_APPROVAL_CONFIG, REPAIR_APPROVAL_DISABLED, repairApprovalActiveFor } from "../../shared/repair-approval-config";
+import { REPAIR_APPROVAL_CONFIG, REPAIR_APPROVAL_DISABLED, repairApprovalActiveFor, repairOwnerWindowMs } from "../../shared/repair-approval-config";
 import { PROVISIONAL_HEADLINE } from "../../src/lib/provisional-repairs";
 import { requireAppWriter } from "./lib/app-write-auth";
 import { sessionWriteRefusal } from "./lib/session-revocation";
 import { requireAppWriteOrigin } from "./lib/app-write-origin";
 import {
-  READER_TEXT, abandonUndispatched, closeVerified, createAuthorityClient, createProductionTargetTransport,
-  dispatchFields, dispatchNote, openAdmission, verifyRepairTarget,
+  READER_TEXT, abandonUndispatched, closeVerified, concludeOwner, createAuthorityClient, createProductionTargetTransport,
+  dispatchFields, dispatchNote, openAdmission, recordNote, verifyRepairTarget, type ConcludeResult,
 } from "./lib/blob-authority";
 import { configuredBoundary, fieldValue } from "./lib/ghl-write-boundary";
 import {
@@ -69,6 +70,11 @@ const json = (statusCode: number, data: unknown) => ({ statusCode, headers: { "C
 const NOTHING_SENT = "Nothing was sent; the save could not start";
 const notSent = (code: string) => json(503, { outcome: "not_sent", code, error: NOTHING_SENT });
 const blocked = (code: string) => json(409, { outcome: "blocked", code, text: READER_TEXT.needsReview });
+/* Bones R3 ACCEPT wording for a save that ends without verifying: what the record now says. Still owned (ADMITTED or
+   NOTED within the window) -> Saving; handed off -> Verification pending; labelled -> Needs review. */
+const ownedBlocked = (code: string) => json(409, { outcome: "blocked", code, text: READER_TEXT.saving });
+const concluded = (code: string, c: ConcludeResult) => json(409, { outcome: "blocked", code,
+  text: c.kind === "concluded" ? (c.state === "VERIFY_PENDING" ? READER_TEXT.pendingVerification : READER_TEXT.needsReview) : READER_TEXT.saving });
 
 export const handler = async (event: any, context?: unknown) => {
   if (!repairApprovalActiveFor(process.env.IAOS_ENV)) return json(404, { error: "Not found", by: REPAIR_APPROVAL_DISABLED });
@@ -127,12 +133,13 @@ export const handler = async (event: any, context?: unknown) => {
       estimate: fieldValue(opportunity.customFields, config.opportunityFacts.repairs, "opportunity").value,
       approval: fieldValue(opportunity.customFields, setup.approvalFieldId, "opportunity").value,
     };
-    const payload = validatePayload({ opportunityId, contactId, operator, total: recomputed.total, complete: true, lineCount: recomputed.lineCount, basisDigest: recomputed.basisDigest });
+    const payload = validatePayload({ opportunityId, contactId, operator, total: recomputed.total, complete: recomputed.complete, lineCount: recomputed.lineCount, basisDigest: recomputed.basisDigest });
     if (!payload) return json(400, { outcome: "not_sent", error: "Invalid repair approval request" });
 
     const client = createAuthorityClient({
       siteID: setup.siteID, token: setup.token, timeoutMs: D.authorityTimeoutMs, deadline, minStartMs: D.minStartMs,
       releaseReserveMs: D.releaseReserveMs, closeReserveMs: D.closeReserveMs, sendFloorsMs: { note: D.floorsMs.notePost, fields: D.floorsMs.fieldsPut },
+      ownerWindowMs: repairOwnerWindowMs(),
     });
     const transport = createProductionTargetTransport({ fieldIds: { repairEstimate: config.opportunityFacts.repairs, repairApprovalId: setup.approvalFieldId }, timeoutMs: D.ghlWriteTimeoutMs, readTimeoutMs: D.ghlReadTimeoutMs });
     const scope = approvalScope(setup.env, config.locationId, opportunityId);
@@ -153,26 +160,38 @@ export const handler = async (event: any, context?: unknown) => {
       if (released.kind === "released") return json(503, { outcome: "not_sent", code: "note_not_sent", error: NOTHING_SENT });
       return blocked(released.kind === "release_unknown" ? "release_unknown" : `release_${released.kind}`);
     }
-    if (note.kind !== "definite") return blocked(`note_${note.kind}`);
+    // No note id established (uncertain POST, or a 2xx without a usable id): the record stays ADMITTED -- Saving within
+    // the window, then Needs review (ruling case 1). Nothing else is sent.
+    if (note.kind !== "definite") return ownedBlocked(`note_${note.kind}`);
+
+    // R3: the note id is recorded durably BEFORE the fields are sent; if it is not, the fields are never sent.
+    const noted = await recordNote(open.admission);
+    if (noted.kind !== "recorded") return ownedBlocked(`note_record_${noted.kind === "not_recorded" ? noted.reason : noted.kind}`);
 
     const fields = await dispatchFields(open.admission, payload);
-    if (fields.kind !== "definite") return blocked(`fields_${fields.kind}`);
+    // Fields provably never sent: the approval cannot verify -> Needs review. Sent with an unknown outcome: hand off as
+    // "uncertain" (GHL may still apply it; any mismatch stays Verification pending -- ruling case 2).
+    if (fields.kind === "not_sent") return concluded("fields_not_sent", await concludeOwner(open.admission, { state: "HELD_RECOVERY", reason: "fields_not_sent" }));
+    if (fields.kind !== "definite") return concluded(`fields_${fields.kind}`, await concludeOwner(open.admission, { state: "VERIFY_PENDING", reason: `fields_${fields.kind}`, fields: "uncertain" }));
 
+    const handOff = async (code: string) => concluded(code, await concludeOwner(open.admission, { state: "VERIFY_PENDING", reason: code, fields: "definite" }));
     let token = null;
     for (let pass = 1; pass <= 3 && token === null; pass++) {
-      if (left() < D.floorsMs.verifyPass) return blocked("deadline_verify");
+      if (left() < D.floorsMs.verifyPass) return handOff("deadline_verify");
       const v = await verifyRepairTarget(open.admission, payload);
       if (v.kind === "verified") token = v.token;
       else if (v.kind === "pending") {
-        if (left() < REPAIR_APPROVAL_CONFIG.verifyPassDelayMs + D.floorsMs.verifyPass) return blocked("deadline_verify");
+        if (left() < REPAIR_APPROVAL_CONFIG.verifyPassDelayMs + D.floorsMs.verifyPass) return handOff("deadline_verify");
         await sleep(REPAIR_APPROVAL_CONFIG.verifyPassDelayMs);
-      } else return blocked(`verify_${v.kind}`);
+      } else if (v.kind === "hold" && v.reason === "authority_changed") return ownedBlocked("verify_authority_changed");
+      else return handOff(`verify_${v.kind === "hold" ? v.reason : v.kind}`);
     }
-    if (token === null) return blocked("verify_no_token");
+    if (token === null) return handOff("verify_no_token");
 
-    if (left() < D.floorsMs.close) return blocked("deadline_before_close");
+    if (left() < D.floorsMs.close) return handOff("deadline_before_close");
     const closed = await closeVerified(token);
-    if (closed.kind !== "committed") return blocked(`close_${closed.kind}`);
+    // fenced: still NOTED (recoverable once the window expires); unknown / refused / not sent: whatever the record says.
+    if (closed.kind !== "committed") return ownedBlocked(`close_${closed.kind}`);
     return json(200, { outcome: "verified", total: payload.total, text: READER_TEXT.checked(new Date().toISOString()) });
   } catch {
     // Before admission nothing was sent to GHL or the authority (the Opportunity read failed).

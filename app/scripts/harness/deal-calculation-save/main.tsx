@@ -17,7 +17,7 @@ import { formatDealCalculationNote, parseDealCalculationNote } from "../../../sr
    the URL asks for the off branch (?saveDisabled=1). The test answers ghl-write itself; nothing reaches GHL. */
 setRuntimeConfig({ ...projectRuntimeConfig(getConfig("test")), dealCalculationSave: { enabled: new URLSearchParams(location.search).get("saveDisabled") !== "1" } });
 setAppWriteSession({ token: "offline-harness", expiresAt: "2099-01-01T00:00:00.000Z" });
-(window as unknown as Record<string, unknown>).__dealCalc = { format: formatDealCalculationNote, parse: parseDealCalculationNote, arvField: getConfig("test").opportunityFacts.arv };
+(window as unknown as Record<string, unknown>).__dealCalc = { format: formatDealCalculationNote, parse: parseDealCalculationNote, arvField: getConfig("test").opportunityFacts.arv, currentOfferField: getConfig("test").opportunityFacts.currentOffer };
 
 const [{ BrowserRouter, Routes, Route }, { default: DealCalculator }] = await Promise.all([
   import("react-router-dom"),

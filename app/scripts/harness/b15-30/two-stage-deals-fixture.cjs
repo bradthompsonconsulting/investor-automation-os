@@ -17,6 +17,12 @@
  *          transaction and seller price recorded, NO ARV (no approval note, no ARV value). Expected next step: approve
  *          the ARV (Underwriting).
  *
+ * Repairs approval (Captain D5, 2026-11-20): every deal whose Opportunity carries a repair total ALSO carries the
+ * Underwriting approval note an Approve now writes (iaos-repair-approval-v1, underwriting_approve, same deal and amount),
+ * so it reads approved -- EXCEPT seller "Confirm Fixture" (fixtureConfirmContact, OPP_K): $40,000 recorded on the deal
+ * with NO approval, everything else recorded. Expected next step: confirm the $40,000 repair total (Seller Call). Its
+ * Confirm note is accepted in memory.
+ *
  * `state.gone` (a Set of opportunity ids): deals no longer this contact's -- left out of the pipeline list, and their
  * own read answers 404. B15-30 R1 uses it for "the link names Deal A and A is unavailable".
  *
@@ -29,6 +35,7 @@ const APP = path.resolve(__dirname, '..', '..', '..');
 const { getConfig } = require(path.join(APP, 'shared/ghl-config.ts'));
 const { formatArvApprovalNote } = require(path.join(APP, 'src/lib/arv-persist.ts'));
 const { formatPropertyIdentityConfirmationNote, formatTransactionAssumptionsNote, formatSellerPricePositionNote } = require(path.join(APP, 'src/lib/seller-call-readiness-carriers.ts'));
+const { formatRepairApprovalNote } = require(path.join(APP, 'src/lib/repair-approval-ledger.ts'));
 
 const CONFIG = getConfig('test');
 const IDS = { oppArv: CONFIG.opportunityFacts.arv, oppRepairs: CONFIG.opportunityFacts.repairs, assignmentMode: CONFIG.opportunityFields.assignmentMode };
@@ -39,10 +46,18 @@ const O = 'fixtureOtherContact';
 const OPP_O = `${O}-deal`;
 const V = 'fixtureArvContact';
 const OPP_V = `${V}-deal`;
+const K = 'fixtureConfirmContact';
+const OPP_K = `${K}-deal`;
+/* Bones REVISE 2026-11-20: a cents amount, recorded and unapproved -- the Next label, Confirm and the record must agree. */
+const C49 = 'fixtureCentsContact';
+const OPP_C49 = `${C49}-deal`;
+const CENTS_REPAIRS = 40000.49;
 const ARV = 650000;
 const DEAL_B_REPAIRS = 40000;
 const SELLER_PRICE = 425000;
 const ADDRESS = { address1: '77 Guide Ln', city: 'Austin', state: 'TX', postalCode: '78701' };
+/* INV-131 selected property: each deal's own address fields; here they are the contact's address. */
+const { dealAddressFields, DEAL_ADDRESS_FIELDS } = require('../seller-call-offer-ready-fixture.cjs');
 const DISPLAY_ADDRESS = [ADDRESS.address1, [ADDRESS.city, [ADDRESS.state, ADDRESS.postalCode].filter(Boolean).join(', ')].filter(Boolean).join(', ')].filter(Boolean).join(', ');
 const POLICY_HUMAN = {
   sellingCostPct: '10', closingCost: '2500', monthlyCarry: '500', holdMonths: '5', buyerProfitPct: '15',
@@ -50,7 +65,7 @@ const POLICY_HUMAN = {
 };
 const POLICY_VALUES = Object.entries(POLICY_HUMAN).map(([k, value]) => ({ id: CONFIG.customValues[k], value }));
 
-function dealNotes(opp, tag, { transaction = true, arv = true } = {}) {
+function dealNotes(opp, tag, { transaction = true, arv = true, approvedRepairs = null } = {}) {
   const n = (id, body) => ({ id: `${tag}-${id}`, body, dateAdded: '2026-09-30T15:00:00.000Z' });
   return [
     ...(arv ? [n('arv', formatArvApprovalNote({ kind: 'approved', amount: ARV, recommendedArv: ARV, revision: 1 }, {
@@ -62,6 +77,7 @@ function dealNotes(opp, tag, { transaction = true, arv = true } = {}) {
     ...(transaction ? [n('transaction', formatTransactionAssumptionsNote({ opportunityId: opp, at: '2026-09-30T15:02:00.000Z', operator: null,
       transactionStructure: { kind: 'value', value: 'Assignment of contract' }, closingPossession: { kind: 'value', value: 'Close in 30 days; vacant at closing' }, titleComplications: { kind: 'none' } }))] : []),
     n('seller-price', formatSellerPricePositionNote({ opportunityId: opp, at: '2026-09-30T15:03:00.000Z', operator: null, kind: 'price', price: SELLER_PRICE })),
+    ...(approvedRepairs !== null ? [n('repairs-approval', formatRepairApprovalNote({ opportunityId: opp, amount: approvedRepairs, kind: 'underwriting_approve', at: '2026-09-30T15:04:00.000Z', operator: null }))] : []),
   ];
 }
 
@@ -70,6 +86,8 @@ const SELLERS = {
   [G]: { first: 'Guide', phone: '+15555550177', deals: [[OPP_A, 'Deal A'], [OPP_B, 'Deal B']] },
   [O]: { first: 'Other', phone: '+15555550178', deals: [[OPP_O, 'Other deal']] },
   [V]: { first: 'Arv', phone: '+15555550179', deals: [[OPP_V, 'Arv deal']] },
+  [K]: { first: 'Confirm', phone: '+15555550180', deals: [[OPP_K, 'Confirm deal']] },
+  [C49]: { first: 'Cents', phone: '+15555550181', deals: [[OPP_C49, 'Cents deal']] },
 };
 const CONTACT_OF = Object.fromEntries(Object.entries(SELLERS).flatMap(([c, s]) => s.deals.map(([o]) => [o, c])));
 
@@ -81,6 +99,8 @@ function twoStageDeals() {
     if (opp === OPP_B) return [ARV, DEAL_B_REPAIRS, state.modes[OPP_B] ?? null];
     if (opp === OPP_O) return [ARV, DEAL_B_REPAIRS, 'Standard Minimum'];
     if (opp === OPP_V) return [null, DEAL_B_REPAIRS, 'Standard Minimum'];
+    if (opp === OPP_K) return [ARV, DEAL_B_REPAIRS, 'Standard Minimum'];
+    if (opp === OPP_C49) return [ARV, CENTS_REPAIRS, 'Standard Minimum'];
     return [null, null, null];
   };
   const oppFields = (opp, singular) => {
@@ -95,13 +115,15 @@ function twoStageDeals() {
   const row = (id, name) => { const c = CONTACT_OF[id]; return { id, contactId: c, contactName: SELLERS[c].first, opportunityName: name, phone: '', email: '', stageId: 'fixture-stage', customFields: oppFields(id, false) }; };
   const contact = (c) => ({ id: c, firstName: SELLERS[c].first, lastName: 'Fixture', phone: SELLERS[c].phone });
   return {
-    G, OPP_A, OPP_B, O, OPP_O, V, OPP_V,
+    G, OPP_A, OPP_B, O, OPP_O, V, OPP_V, K, OPP_K, C49, OPP_C49,
     reset() {
       state = {
         notes: {
-          [G]: [{ id: 'g-seed', body: 'Seed note for Guide', dateAdded: '2026-09-30T12:00:00.000Z' }, ...dealNotes(OPP_A, 'da'), ...dealNotes(OPP_B, 'db')],
-          [O]: [{ id: 'o-seed', body: 'Seed note for Other', dateAdded: '2026-09-30T12:00:00.000Z' }, ...dealNotes(OPP_O, 'do', { transaction: false })],
-          [V]: [{ id: 'v-seed', body: 'Seed note for Arv', dateAdded: '2026-09-30T12:00:00.000Z' }, ...dealNotes(OPP_V, 'dv', { arv: false })],
+          [G]: [{ id: 'g-seed', body: 'Seed note for Guide', dateAdded: '2026-09-30T12:00:00.000Z' }, ...dealNotes(OPP_A, 'da'), ...dealNotes(OPP_B, 'db', { approvedRepairs: DEAL_B_REPAIRS })],
+          [O]: [{ id: 'o-seed', body: 'Seed note for Other', dateAdded: '2026-09-30T12:00:00.000Z' }, ...dealNotes(OPP_O, 'do', { transaction: false, approvedRepairs: DEAL_B_REPAIRS })],
+          [V]: [{ id: 'v-seed', body: 'Seed note for Arv', dateAdded: '2026-09-30T12:00:00.000Z' }, ...dealNotes(OPP_V, 'dv', { arv: false, approvedRepairs: DEAL_B_REPAIRS })],
+          [K]: [{ id: 'k-seed', body: 'Seed note for Confirm', dateAdded: '2026-09-30T12:00:00.000Z' }, ...dealNotes(OPP_K, 'dk')],
+          [C49]: [{ id: 'c-seed', body: 'Seed note for Cents', dateAdded: '2026-09-30T12:00:00.000Z' }, ...dealNotes(OPP_C49, 'dc')],
         },
         modes: {}, created: 0, writes: [], gone: new Set(),
       };
@@ -128,11 +150,11 @@ function twoStageDeals() {
         case 'detail': return SELLERS[req.contact] ? ok({ contact: { ...contact(req.contact), ...ADDRESS, customFields: [] } }) : { status: 404, body: { error: 'fixture: unknown contact' } };
         case 'row': return SELLERS[req.contact] ? ok({ ...contact(req.contact), tags: [] }) : { status: 404, body: { error: 'fixture: unknown contact' } };
         case 'opp-read':
-          return CONTACT_OF[req.target] && !state.gone.has(req.target) ? ok({ opportunity: { id: req.target, contactId: CONTACT_OF[req.target], customFields: oppFields(req.target, true) } }) : { status: 404, body: { error: 'fixture: unknown opportunity' } };
+          return CONTACT_OF[req.target] && !state.gone.has(req.target) ? ok({ opportunity: { id: req.target, contactId: CONTACT_OF[req.target], customFields: [...oppFields(req.target, true), ...dealAddressFields(ADDRESS)] } }) : { status: 404, body: { error: 'fixture: unknown opportunity' } };
         case 'ghl-opportunities': return ok({ pipelineId: 'fixture-pipeline', stages: [], opportunities: Object.values(SELLERS).flatMap((s) => s.deals.filter(([id]) => !state.gone.has(id)).map(([id, name]) => row(id, name))) });
         case 'ghl-underwriting-policy': return ok({ values: POLICY_VALUES });
         case 'ghl-contact-conversations': return ok({ messages: [], conversations: [] });
-        case 'defs': return ok({ customFields: [] });
+        case 'defs': return ok({ customFields: DEAL_ADDRESS_FIELDS });
         case 'folder': return ok({ customField: { id: 'folder', name: 'Folder', position: 0 } });
         default: return null;
       }
@@ -140,4 +162,4 @@ function twoStageDeals() {
   };
 }
 
-module.exports = { twoStageDeals, G, OPP_A, OPP_B, O, OPP_O, V, OPP_V, DEAL_B_REPAIRS };
+module.exports = { twoStageDeals, G, OPP_A, OPP_B, O, OPP_O, V, OPP_V, K, OPP_K, C49, OPP_C49, DEAL_B_REPAIRS, CENTS_REPAIRS };

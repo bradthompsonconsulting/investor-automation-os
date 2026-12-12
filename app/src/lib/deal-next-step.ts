@@ -13,15 +13,16 @@
  *     economics).
  *   - The offer review is Brad's decision. This model never approves, sends or records anything.
  *   - Records not yet read, or a failed read, never skip a step: the result says the records are loading / unreadable.
- *   - Repairs (Captain 2026-11-19): a repair total recorded on the deal's OWN Opportunity counts as done for that deal
- *     (Underwriting's approval path is its writer), as does a repairs category Seller Call readiness already supports.
- *     Readiness itself is unchanged by this rule.
+ *   - Repairs (Captain D5, 2026-11-20; supersedes the 2026-11-19 "deal total counts"): the deal's repairs approval
+ *     state from the ONE shared rule (lib/repair-approval-ledger.ts) decides -- blank: enter Estimated Repairs
+ *     (Underwriting); recorded without a matching approval: confirm the displayed amount (Seller Call, one click);
+ *     approved for this deal and amount: done, advance.
  */
 import type { MaterialCategory, ReadinessResult } from "./underwriting/offer-readiness";
 import type { Board8Economics } from "./underwriting/board8-economics";
 
 export type DealStepId =
-  | "property" | "repairs" | "arv" | "assignment_mode" | "policy" | "transaction" | "seller_price" | "offer_review"
+  | "property" | "repairs" | "confirm_repairs" | "arv" | "assignment_mode" | "policy" | "transaction" | "seller_price" | "offer_review"
   | "contract_checklist" | "contract_ready";
 
 /** Where the step is done: on Seller Call itself, by deep link into Underwriting, or (no IAOS editor) in GHL. */
@@ -39,8 +40,10 @@ export type DealStepState = {
   records: "loading" | "unreadable" | "ready";
   readiness: ReadinessResult | null;
   economics: Board8Economics | null;
-  /** The deal's own Opportunity carries a repair total (null = not read). */
-  dealRepairsRecorded: boolean | null;
+  /** The deal's repairs approval state from the shared rule (null = not read). `dealRepairsAmountText`: the recorded
+   *  amount as the page shows it, for the confirm step's label. */
+  dealRepairs: "approved" | "unconfirmed" | "pending" | "blank" | null;
+  dealRepairsAmountText?: string | null;
   /** The deal's own Opportunity carries an Assignment Mode (null = not read). */
   dealAssignmentModeRecorded: boolean | null;
   /** B15-30 navigation (Captain 2026-11-20): the deal's recorded outcome. Once an agreement is reached the guided step
@@ -53,7 +56,8 @@ export type NextDealStep =
   | { kind: "checking"; message: string }
   | { kind: "unreadable"; message: string };
 
-/** The steps in order: the six readiness categories (CATEGORY_PRIORITY), deal economics split into its two inputs. */
+/** The steps in order: the six readiness categories (CATEGORY_PRIORITY), deal economics split into its two inputs. The
+ *  repairs slot is "repairs" (enter) or "confirm_repairs" (confirm the recorded amount), never both. */
 export const DEAL_STEP_ORDER: readonly DealStepId[] = [
   "property", "repairs", "arv", "assignment_mode", "policy", "transaction", "seller_price", "offer_review",
 ];
@@ -62,6 +66,7 @@ export const DEAL_STEP_ORDER: readonly DealStepId[] = [
 export const STEP_TARGET: Readonly<Record<DealStepId, string>> = {
   property: "property-identity-panel",
   repairs: "underwriting-repair-estimator",
+  confirm_repairs: "repairs-approval-panel",
   arv: "arv-comps-workspace",
   assignment_mode: "assignment-mode-selector",
   policy: "",
@@ -92,15 +97,31 @@ function policyGap(e: Board8Economics): string | null {
 }
 
 type Agreed = { priceText: string; checklistDone: number; checklistTotal: number };
-function stepFor(id: DealStepId, state: { readiness: ReadinessResult; economics: Board8Economics; agreement?: Agreed | null }, policy: string | null): DealStep {
+function stepFor(id: DealStepId, state: { readiness: ReadinessResult; economics: Board8Economics; amountText?: string | null; agreement?: Agreed | null; repairsPending?: boolean }, policy: string | null): DealStep {
   const overridden = state.readiness.humanAction.kind === "overridden";
   switch (id) {
     case "property":
       return { id, label: "Next: confirm the property (Seller Call)", destination: { kind: "seller_call", target: STEP_TARGET.property },
         reason: "The property this deal is about is not confirmed yet." };
     case "repairs":
+      /* Bones R3 ACCEPT: an unresolved Underwriting save on this deal (saving / verification pending / needs review) --
+         the repairs step stays open and points at Underwriting, where Check again lives. Never approved. */
+      if (state.repairsPending) return { id, label: "Next: finish the repair approval (Underwriting)", destination: { kind: "underwriting", target: STEP_TARGET.repairs },
+        reason: "This deal's repair approval is not verified yet." };
       return { id, label: "Next: enter Estimated Repairs (Underwriting)", destination: { kind: "underwriting", target: STEP_TARGET.repairs },
         reason: overridden ? "No repair total is recorded on this deal. Your readiness override does not replace it." : "No repair total is recorded on this deal yet." };
+    case "confirm_repairs": {
+      /* The exact amount as the Confirm button shows it ($40,000.49; an explicit $0 stays "$0"). Without one (a caller
+         that passes no amount), the wording names "the recorded repair total" ONCE -- never "the the … repair total
+         repair total" (Board 15-30 integration, Captain 2026-11-21). */
+      const amount = state.amountText ?? null;
+      const what = amount !== null ? `the ${amount} repair total` : "the recorded repair total";
+      const records = amount !== null ? `${amount} in repairs` : "a repair total";
+      return { id, label: `Next: confirm ${what} (Seller Call)`, destination: { kind: "seller_call", target: STEP_TARGET.confirm_repairs },
+        reason: overridden
+          ? `This deal records ${records}, not yet confirmed as approved. Your readiness override does not replace it.`
+          : `This deal records ${records}, not yet confirmed as approved.` };
+    }
     case "arv":
       return { id, label: "Next: approve the ARV (Underwriting)", destination: { kind: "underwriting", target: STEP_TARGET.arv },
         reason: overridden ? "No approved ARV is on record for this deal. Your readiness override does not replace it." : "No approved ARV is on record for this deal yet." };
@@ -116,8 +137,11 @@ function stepFor(id: DealStepId, state: { readiness: ReadinessResult; economics:
     case "seller_price":
       return { id, label: "Next: record the seller's price position (Seller Call)", destination: { kind: "seller_call", target: STEP_TARGET.seller_price },
         reason: "The seller's price position (or a refusal to give one) is not recorded for this deal yet." };
+    /* Seller Workspace Part 4 (Captain GO 2026-11-30, plan v3/v4 G9; supersedes 2026-11-20 "finish it in place"): after a
+       verified agreement, Next opens the Contract Workspace for THIS deal whatever the checklist progress. The checklist
+       itself stays on Seller Call (agreement banner), and its link opens the same deal. */
     case "contract_checklist":
-      return { id, label: "Next: finish the contract checklist (Seller Call)", destination: { kind: "seller_call", target: STEP_TARGET.contract_checklist },
+      return { id, label: "Next: open the Contract Workspace", destination: { kind: "contract" },
         reason: state.agreement ? `Agreement reached at ${state.agreement.priceText}. ${state.agreement.checklistDone} of ${state.agreement.checklistTotal} contract checklist items done.` : "The contract checklist is not complete yet." };
     case "contract_ready":
       return { id, label: "Next: open Contract Ready", destination: { kind: "contract" },
@@ -155,7 +179,7 @@ export function openStepInstruction(next: NextDealStep): string | null {
 /** The next unfinished step for the selected deal, derived fresh from its records. */
 export function nextDealStep(s: DealStepState): NextDealStep {
   if (s.records === "unreadable") return { kind: "unreadable", message: "This deal's records could not be read, so the next step is not known. Reload to try again." };
-  if (s.records === "loading" || !s.readiness || !s.economics || s.dealRepairsRecorded === null || s.dealAssignmentModeRecorded === null) {
+  if (s.records === "loading" || !s.readiness || !s.economics || s.dealRepairs === null || s.dealAssignmentModeRecorded === null) {
     return { kind: "checking", message: "Reading this deal's records…" };
   }
   const r = s.readiness;
@@ -171,7 +195,8 @@ export function nextDealStep(s: DealStepState): NextDealStep {
   }
   const isDone: Record<DealStepId, boolean> = {
     property: supported(r, "property_identity"),
-    repairs: s.dealRepairsRecorded || supported(r, "repairs_condition"),
+    repairs: s.dealRepairs === "approved",
+    confirm_repairs: s.dealRepairs === "approved",
     arv: supported(r, "arv"),
     assignment_mode: s.dealAssignmentModeRecorded,
     policy: policy === null,
@@ -182,8 +207,9 @@ export function nextDealStep(s: DealStepState): NextDealStep {
   };
   const total = DEAL_STEP_ORDER.length;
   const done = DEAL_STEP_ORDER.filter((id) => isDone[id]).length;
-  const next = DEAL_STEP_ORDER.find((id) => !isDone[id])!;   // offer_review is never done, so one always exists
-  return { kind: "step", step: stepFor(next, { readiness: r, economics: s.economics }, policy), done, total };
+  const first = DEAL_STEP_ORDER.find((id) => !isDone[id])!;   // offer_review is never done, so one always exists
+  const next: DealStepId = first === "repairs" && s.dealRepairs === "unconfirmed" ? "confirm_repairs" : first;
+  return { kind: "step", step: stepFor(next, { readiness: r, economics: s.economics, amountText: s.dealRepairsAmountText ?? null, repairsPending: s.dealRepairs === "pending" }, policy), done, total };
 }
 
 /* ── Guided navigation: Previous / Next (Captain 2026-11-20, from Brad's Test walkthrough) ─────────────────────────
@@ -197,14 +223,22 @@ export const GUIDED_FIELD_STEPS: readonly DealStepId[] = NAV_ORDER.filter((id) =
 
 /** Short names for "Reviewing: …". */
 export const STEP_TITLE: Readonly<Record<DealStepId, string>> = {
-  property: "the property", repairs: "Estimated Repairs", arv: "the ARV", assignment_mode: "Assignment Mode",
+  property: "the property", repairs: "Estimated Repairs", confirm_repairs: "the repair total", arv: "the ARV", assignment_mode: "Assignment Mode",
   policy: "Investor Policy values", transaction: "the transaction assumptions", seller_price: "the seller's price position",
   offer_review: "the offer review", contract_checklist: "the contract checklist", contract_ready: "Contract Ready",
 };
 
+/* ONE Repairs position (Board 15-30 integration, Captain 2026-11-21). "repairs" (enter Estimated Repairs, Underwriting)
+   and "confirm_repairs" (confirm the recorded amount, Seller Call) are two screens for the SAME place in the guided
+   sequence, never two steps: Previous, Next and a review position treat them as the Repairs position, and which screen
+   it opens is decided by the deal's own repairs approval state (dealStepAt). */
+const navPosition = (id: DealStepId): DealStepId => (id === "confirm_repairs" ? "repairs" : id);
+const navIndex = (id: DealStepId): number => NAV_ORDER.indexOf(navPosition(id));
+
 /** Previous: the nearest guided field step before `from`; null at the first one (Previous is then disabled). */
 export function previousGuidedStep(from: DealStepId): DealStepId | null {
-  const i = NAV_ORDER.indexOf(from);
+  const i = navIndex(from);
+  if (i < 0) return null;
   for (let j = i - 1; j >= 0; j--) if (GUIDED_FIELD_STEPS.includes(NAV_ORDER[j])) return NAV_ORDER[j];
   return null;
 }
@@ -212,22 +246,29 @@ export function previousGuidedStep(from: DealStepId): DealStepId | null {
 /** Next, from a review position: the nearest later guided field step; null once that reaches the live (next
  *  unfinished) step -- Next then returns to the live step. */
 export function nextGuidedStep(from: DealStepId, live: DealStepId): DealStepId | null {
-  const i = NAV_ORDER.indexOf(from), stop = NAV_ORDER.indexOf(live);
+  const i = navIndex(from), stop = navIndex(live);
+  if (i < 0 || stop < 0) return null;
   for (let j = i + 1; j < stop; j++) if (GUIDED_FIELD_STEPS.includes(NAV_ORDER[j])) return NAV_ORDER[j];
   return null;
 }
 
 /** A requested review position is honoured only when it is a guided field step strictly BEFORE the live step (an
- *  unknown, later or current step means "no review": the live step). */
+ *  unknown, later or current step means "no review": the live step). "confirm_repairs" names the Repairs position. */
 export function reviewCursor(next: NextDealStep, requested: string | null): DealStepId | null {
   if (next.kind !== "step" || requested === null) return null;
-  const id = requested as DealStepId;
+  const known = (NAV_ORDER as readonly string[]).includes(requested) || requested === "confirm_repairs";
+  if (!known) return null;
+  const id = navPosition(requested as DealStepId);
   if (!GUIDED_FIELD_STEPS.includes(id)) return null;
-  return NAV_ORDER.indexOf(id) < NAV_ORDER.indexOf(next.step.id) ? id : null;
+  return navIndex(id) < navIndex(next.step.id) ? id : null;
 }
 
-/** The step at any position, with the same wording and destination as the live step (null while records load). */
+/** The step at any position, with the same wording and destination as the live step (null while records load). The
+ *  Repairs position opens the screen the deal's repairs approval state calls for: a recorded amount awaiting approval
+ *  -> "confirm the $X repair total" (Seller Call, exact amount); otherwise Estimated Repairs (Underwriting). */
 export function dealStepAt(s: DealStepState, id: DealStepId): DealStep | null {
   if (s.records !== "ready" || !s.readiness || !s.economics) return null;
-  return stepFor(id, { readiness: s.readiness, economics: s.economics, agreement: s.agreement && s.agreement.kind === "accepted" ? s.agreement : null }, policyGap(s.economics));
+  const at: DealStepId = navPosition(id) === "repairs" ? (s.dealRepairs === "unconfirmed" ? "confirm_repairs" : "repairs") : id;
+  return stepFor(at, { readiness: s.readiness, economics: s.economics, amountText: s.dealRepairsAmountText ?? null, repairsPending: s.dealRepairs === "pending",
+    agreement: s.agreement && s.agreement.kind === "accepted" ? s.agreement : null }, policyGap(s.economics));
 }

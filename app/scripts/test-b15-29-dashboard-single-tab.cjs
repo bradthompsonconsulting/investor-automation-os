@@ -998,8 +998,8 @@ async function main() {
       const press = async (id) => { try { await tid(id).click({ timeout: 4000 }); return true; } catch { return false; } };
       const fill = async (id, v) => { try { await tid(id).fill(v, { timeout: 4000 }); return true; } catch { return false; } };
       await press('sc-nav-opening'); await fill('sc-field-opening-response', 'Open to talking');
-      await press('sc-nav-occupancy'); await tid('sc-field-occupancy-occupancy').selectOption('Tenant Occupied').catch(() => {});
-      await press('sc-nav-timing'); await fill('sc-field-timing-timing', 'Close by March 1');
+      await press('sc-nav-goal'); await tid('sc-field-occupancy-occupancy').selectOption('Tenant Occupied').catch(() => {});
+      /* Captain 2026-11-25 (third walkthrough): Preferred timing is ASAP / Flexible; ASAP with the preferred closing date 2027-03-01 stands in for the old typed 'Close by March 1' (both differ from the record). */ await press('sc-field-timing-timing-asap'); await fill('sc-field-timing-timing-date', '2027-03-01');
       await fill('sc-call-notes', 'SC3 old-session call.'); await press('sc-nav-summary');
       const b0 = T.log.length; await press('sc-save');
       for (let i = 0; i < 1500 && !T.log.slice(b0).some((e) => e.fn === 'ghl-write' && e.status !== undefined); i++) await sleep(10);
@@ -1046,8 +1046,8 @@ async function main() {
       const fill = async (T, id, v) => { try { await tid(T, id).fill(v, { timeout: 4000 }); return true; } catch { return false; } };
       const typeCall = async (T) => {
         await press(T, 'sc-nav-opening'); await fill(T, 'sc-field-opening-response', 'Open to talking');
-        await press(T, 'sc-nav-occupancy'); await tid(T, 'sc-field-occupancy-occupancy').selectOption('Tenant Occupied').catch(() => {});
-        await press(T, 'sc-nav-timing'); await fill(T, 'sc-field-timing-timing', 'Close by March 1');
+        await press(T, 'sc-nav-goal'); await tid(T, 'sc-field-occupancy-occupancy').selectOption('Tenant Occupied').catch(() => {});
+        /* Captain 2026-11-25 (third walkthrough): Preferred timing is ASAP / Flexible; ASAP with the preferred closing date 2027-03-01 stands in for the old typed 'Close by March 1' (both differ from the record). */ await press(T, 'sc-field-timing-timing-asap'); await fill(T, 'sc-field-timing-timing-date', '2027-03-01');
         await press(T, 'sc-nav-price'); await fill(T, 'sc-field-price-amount', '410000');
         await fill(T, 'sc-call-notes', 'SC one-login rendered call.');
         await press(T, 'sc-nav-summary');

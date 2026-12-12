@@ -1,6 +1,6 @@
 import { connectLambda, getStore } from "@netlify/blobs";
 import { requireAppWriteOrigin } from "./lib/app-write-origin";
-import { validateLedgerNote } from "./lib/write-note-guard";
+import { validateLedgerNote, LedgerNoteRefused } from "./lib/write-note-guard";
 import { verifyUnderContractStageTransitionReady } from "./lib/write-derived-note";
 import { getConfig, sellerConversationSaveEnabled } from "../../shared/ghl-config";
 import { isSellerConversationNoteText, parseSellerConversationNote } from "../../src/lib/seller-conversation-note";
@@ -224,7 +224,11 @@ export const handler = async (event: any) => {
         if (!dispositions.includes(d)) throw new RefusedBeforeSend(409, { error: "A valid disposition must be confirmed first" });
         if (d === "Follow Up" && !fieldValue(target.customFields, config.fields.callbackDatetimePrecise, "contact").value) throw new RefusedBeforeSend(409, { error: "Follow Up requires a confirmed callback" });
       }
-      if (plan.kind === "note") await validateLedgerNote(boundary, targetId, plan.body!, operator);
+      if (plan.kind === "note") {
+        // INV-104: a readiness / acceptance refusal is definite and decided before anything is sent: keep its code and reasons.
+        try { await validateLedgerNote(boundary, targetId, plan.body!, operator); }
+        catch (e) { if (e instanceof LedgerNoteRefused) throw new RefusedBeforeSend(409, { error: e.message, code: e.code, reasons: e.reasons }); throw e; }
+      }
       await claimWrite(`${operator}:${operation}:${targetId}`, requestId, request);
       if (plan.kind === "note") return { confirmed: true, statusCode: 200, body: await boundary.note(targetId, plan.body!, hooks) };
       if (plan.kind === "task") {

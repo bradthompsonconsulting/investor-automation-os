@@ -13,7 +13,7 @@ import "./FullScriptDrawer.css";
  * A side panel like the Full Script, never a modal: no backdrop, no focus
  * trap, no click-away close. It takes focus when it opens (it sits after the
  * whole workspace in tab order); Escape inside it, or the close button,
- * closes it and the caller returns focus to the Notes button. `notes` is
+ * closes it and the caller returns focus to its opener. `notes` is
  * null until THIS contact's load has completed, so another contact's notes
  * are never shown. System records read as their B15-17 summary (NoteBody).
  */
@@ -30,7 +30,7 @@ export function SellerCallNotesPanel({ notes, onClose }: {
       ref={panelRef}
       id="seller-call-notes-panel"
       role="complementary"
-      aria-label="Notes"
+      aria-label="Notes history"
       tabIndex={-1}
       data-testid="seller-call-notes-panel"
       className="seller-call-notes-panel"
@@ -40,13 +40,13 @@ export function SellerCallNotesPanel({ notes, onClose }: {
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "4px" }}>
         <div style={{ fontSize: "15px", fontWeight: 700, color: "#F1F5F9" }}>
-          Notes{newestFirst ? <span style={{ fontSize: "12px", fontWeight: 500, color: "#64748B" }}> · {newestFirst.length}</span> : null}
+          Notes history{newestFirst ? <span style={{ fontSize: "12px", fontWeight: 500, color: "#64748B" }}> · {newestFirst.length}</span> : null}
         </div>
         <button
           type="button"
           onClick={onClose}
           data-testid="seller-call-notes-close"
-          aria-label="Close Notes"
+          aria-label="Close notes history"
           style={{
             background: "transparent", border: "none", color: "#94A3B8", cursor: "pointer",
             padding: "4px", borderRadius: "6px", display: "flex",

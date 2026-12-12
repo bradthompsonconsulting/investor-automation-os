@@ -647,6 +647,9 @@ async function readbackOpportunity(label: string, opportunityId: string, putRes:
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
+/** setRepairEstimate's result: the write's own readback facts, plus the deal's contact (repairs approval, 2026-11-20). */
+type RepairEstimateReadback = { ok: boolean; putStatus: number; sent: number; observed: number | string | null; contactId: string | null };
+
 export const ghl = {
   contacts: {
     // Returns all contacts with scores, paged server-side. Reads GHL's
@@ -1062,7 +1065,7 @@ export const ghl = {
     setRepairEstimate: async (
       opportunityId: string,
       value: number,
-    ): Promise<{ ok: boolean; putStatus: number; sent: number; observed: number | string | null }> => {
+    ): Promise<RepairEstimateReadback> => {
       const fieldId = CONFIG.opportunityFacts.repairs;
       if (!fieldId) throw new Error("setRepairEstimate: no configured id for opportunityFacts.repairs");
       if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
@@ -1082,7 +1085,10 @@ export const ghl = {
       const entry = (opportunity.customFields ?? [])
         .find((field: any) => field.id === fieldId) ?? null;
       const observed = entry === null ? null : readSingularFieldValue(entry);
-      return { ok: entry !== null && observed === sent, putStatus, sent, observed };
+      /* Repairs approval (Jess D1, 2026-11-20): the deal's contact, from this same readback, so the approval note can
+         be appended to the contact that owns the deal. No extra read. */
+      const contactId = typeof opportunity.contactId === "string" && opportunity.contactId !== "" ? opportunity.contactId : null;
+      return { ok: entry !== null && observed === sent, putStatus, sent, observed, contactId };
     },
 
     /**

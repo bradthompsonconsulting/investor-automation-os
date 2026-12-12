@@ -19,7 +19,10 @@ import { createHash } from "node:crypto";
 import { REPAIR_APPROVAL_CONFIG, REPAIR_APPROVAL_FIELD_NOT_PROVISIONED, type SaveDeadlineConfig } from "../../../shared/repair-approval-config";
 import { computeRepairEstimate } from "../../../src/lib/repair-estimation/compute";
 import { OPERATOR_ROWS, buildLines, operatorEstimate, type Answers, type MiscAnswer, type OperatorCondition } from "../../../src/lib/repair-estimation/operator-model";
-import { canonicalJson } from "./blob-authority";
+import { canonicalJson, createAuthorityClient, createProductionTargetTransport, readRepairApproval } from "./blob-authority";
+import { getConfig } from "../../../shared/ghl-config";
+import { repairApprovalActiveFor, repairOwnerWindowMs } from "../../../shared/repair-approval-config";
+import { repairAuthorityVerdict, type RepairAuthorityVerdict } from "../../../src/lib/repair-approval-ledger";
 import { canonicalCurrency } from "./repair-evidence";
 
 export const BASIS_SCHEMA = "iaos-repair-basis-v1";
@@ -29,6 +32,27 @@ const SYSTEMS = new Set<string>(OPERATOR_ROWS.map((r) => r.system));
 export type ApprovalSetup =
   | { kind: "ready"; env: "test"; approvalFieldId: string; siteID: string; token: string }
   | { kind: "not_configured"; code: string };
+
+/**
+ * Bones R3 ACCEPT: the server's own view of a deal's Underwriting repair authority, for the readiness / acceptance
+ * path -- the SAME reader repair-approval-status serves (readRepairApproval, full validation). Inactive environment:
+ * "inactive" (the rule as before). Active but not configured, refused or failing: "unreadable" -- the absence of an
+ * unresolved operation is never assumed.
+ */
+export async function serverRepairAuthority(opportunityId: string, env: NodeJS.ProcessEnv = process.env): Promise<RepairAuthorityVerdict> {
+  if (!repairApprovalActiveFor(env.IAOS_ENV)) return { kind: "inactive" };
+  const setup = approvalSetup(env);
+  if (setup.kind !== "ready") return { kind: "unreadable" };
+  try {
+    const config = getConfig(env.IAOS_ENV);
+    const client = createAuthorityClient({ siteID: setup.siteID, token: setup.token, ownerWindowMs: repairOwnerWindowMs() });
+    const transport = createProductionTargetTransport({ fieldIds: { repairEstimate: config.opportunityFacts.repairs, repairApprovalId: setup.approvalFieldId } });
+    const r = await readRepairApproval(client, transport, approvalScope(setup.env, config.locationId, opportunityId), opportunityId);
+    return repairAuthorityVerdict(r.kind === "refused" ? null : r);
+  } catch {
+    return { kind: "unreadable" };
+  }
+}
 
 /** The configuration gate. Reads environment variables only; performs no I/O. */
 export function approvalSetup(env: NodeJS.ProcessEnv = process.env, config = REPAIR_APPROVAL_CONFIG): ApprovalSetup {
@@ -105,15 +129,19 @@ export function parseSubmittedAnswers(answers: unknown, misc: unknown): { answer
   return { answers: out, misc: { description: misc.description, amount: misc.amount } };
 }
 
+/* `complete` (Captain 2026-11-21): every row answered. An APPROVABLE estimate may leave rows untouched ("Not asked":
+   unknown, not in the total) -- it is admitted with complete: false, recorded as such in the evidence note. */
 export type Recompute =
-  | { kind: "complete"; total: number; lineCount: number; basisDigest: string }
+  | { kind: "complete"; total: number; complete: boolean; lineCount: number; basisDigest: string }
   | { kind: "incomplete" }
   | { kind: "invalid" };
 
 /**
  * The server recompute (r1 §1 "repair total" / "completeness"): the shared
- * calculation core, exactly as the estimator runs it. Incomplete -> never
- * admitted. The basis digest binds every submitted answer, in the fixed
+ * calculation core, exactly as the estimator runs it. Not approvable (an
+ * entirely blank estimate, an invalid amount, a cleared condition) -> never
+ * admitted; untouched "Not asked" rows alone do not block (Captain
+ * 2026-11-21) and are recorded as complete: false. The basis digest binds every submitted answer, in the fixed
  * OPERATOR_ROWS order, plus Miscellaneous; per-line answers are not retained.
  */
 export function recomputeRepairs(answers: Answers, misc: MiscAnswer): Recompute {
@@ -121,7 +149,7 @@ export function recomputeRepairs(answers: Answers, misc: MiscAnswer): Recompute 
   try {
     result = operatorEstimate(answers, (lines) => computeRepairEstimate({ lines, property: { squareFeet: null, bathroomCount: null } }), misc);
   } catch { return { kind: "invalid" }; }
-  if (result.incomplete) return { kind: "incomplete" };
+  if (!result.approvable) return { kind: "incomplete" };
   const total = Math.round(result.total * 100) / 100; // as setRepairEstimate rounds (roundCurrency)
   if (canonicalCurrency(total) === null) return { kind: "invalid" };
   const lineCount = buildLines(answers, misc).length;
@@ -130,7 +158,7 @@ export function recomputeRepairs(answers: Answers, misc: MiscAnswer): Recompute 
     return a ? [r.system, a.condition, a.amount, a.quantity, a.dirty] : [r.system, "not_asked", "", "", false];
   });
   const basisDigest = createHash("sha256").update(canonicalJson({ schema: BASIS_SCHEMA, rows, misc: { description: misc.description, amount: misc.amount } }), "utf8").digest("hex");
-  return { kind: "complete", total, lineCount, basisDigest };
+  return { kind: "complete", total, complete: !result.incomplete, lineCount, basisDigest };
 }
 
 /** r1 §1 precondition digest (advisory): the admission-time Opportunity values of both binding fields. */

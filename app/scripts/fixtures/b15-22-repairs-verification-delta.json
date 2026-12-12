@@ -1,0 +1,52 @@
+{
+  "_comment": "S8-RV: repairs approval pending verification and Check again (Bones R3 ACCEPT 2026-11-22). EIGHT protected changes and ONE addition, chained AFTER S8-RP from the bytes every earlier amendment leaves expected (3b97b36); no write-count amendment. Every earlier amendment and the base manifest are unchanged.",
+  "candidate": "b15-repairs-pending-verification on 3b97b36",
+  "changes": {
+    "netlify/functions/lib/blob-authority.ts": {
+      "from": "7b3d9d59b80c4151e89dcc477b70c5a752d3ac7a5af18d7b171c358130368522",
+      "to": "555b686402dadfefc59679f3d39c05c860169dd3c17cee8c3d8fb8165bc437cb",
+      "reason": "R3: NOTED / VERIFY_PENDING states (exact-key parse), HELD_RECOVERY reasons fields_not_sent / verify_mismatch; one ownership window (admittedAt + configured window, floor 110 s, client option ownerWindowMs); recordNote (ADMITTED -> NOTED before the fields; the owning binding moves to the new etag), concludeOwner (explicit hand-off / fields_not_sent label), closeVerified from NOTED; settleUncertain (one re-read; still possible -> ONE same-kind fence; ambiguous fence = unknown); reverifyPending (Check again: no GHL or TARGET write; full binding incl. operation, admission time, recorded note id, digest, total, approval id; prior/stale vs third evidence; uncertain fields stay pending); reader: saving / pending_verification / needs_review by state and window. Proven by test-repair-completion.cjs (141), test-repair-approval-integration.cjs R3 (86) and its R3_MUTATION negative controls."
+    },
+    "netlify/functions/repair-approval-save.ts": {
+      "from": "05cf0e48c35eee36284fc040b7445cf5077b6e9eb56f9f2f07f55ae9bb2a79ba",
+      "to": "5c69b7dd24c638901846be343d26d6eef99a6192ca51c86b4ccc7cc960cb19ef",
+      "reason": "R3 flow: note -> recordNote -> fields; fields not sent -> HELD_RECOVERY fields_not_sent; fields uncertain -> hand-off VERIFY_PENDING{uncertain}; verify ends without a token -> hand-off VERIFY_PENDING{definite}; texts follow the record (Saving / Verification pending / Needs review). One note POST and one fields PUT at most, unchanged."
+    },
+    "netlify/functions/repair-approval-status.ts": {
+      "from": "ecbce890120e01d620cdd3f278fc2225709e9ccdfe3da3abe48bf12abe041904",
+      "to": "67693cb79ff5aadf1a3bfd41dc1babb5f7ba9cc0614872e7110b04da856311e3",
+      "reason": "Passes the configured ownership window to the reader client (no other change)."
+    },
+    "netlify/functions/lib/repair-approval-integration.ts": {
+      "from": "ab991a2253aa6bfd92be7fa2c295c326a78f109cb50154df0daa7e4e2892d77f",
+      "to": "07ad95cbe58fa6ac26c33c5dec48a834b4cb9f2909d0414172172d039db4c545",
+      "reason": "serverRepairAuthority(opportunityId): the server readiness path's authority verdict from the SAME reader (inactive outside the enabled environment; unreadable on any failure or missing configuration)."
+    },
+    "netlify/functions/lib/ghl-write-boundary.ts": {
+      "from": "5ceaaa3d0ca030668171e1de4efe14834f7ed2f416efaf3cc1310dd3ce1ac21e",
+      "to": "750c3eb17dcfc935847c89af59529df41c31a7f7a328f42266671202e496b690",
+      "reason": "GhlBoundary.repairAuthority(opportunityId) delegates to serverRepairAuthority (the readiness path reaches the authority through the boundary, like every other record it reads)."
+    },
+    "netlify/functions/lib/write-note-guard.ts": {
+      "from": "9e4e31376510c5839c3592b5fa3c4b1e8d72fb7b71a0557d0a7aa6096b81a182",
+      "to": "98105b4dfd715285cb4bc730a2dc3f599425cd317a5ddccd3c639cf379237731",
+      "reason": "authoritativeReadiness passes the boundary's repairAuthority verdict to deriveAuthoritativeReadiness: same-deal precedence in the actual acceptance path."
+    },
+    "shared/repair-approval-config.ts": {
+      "from": "590da3cce3a37b9ed1ab416fc1102a3f2a84f9a178ef4863fdbc73e29baedec9",
+      "to": "1b8846dc1df245b76e1d1d8af821596e89e2ddd0009aa44f1201929699f9b6e3",
+      "reason": "ownership { maxSaveDurationMs 50 000, marginMs 60 000 }; REPAIR_OWNER_WINDOW_FLOOR_MS 110 000 and repairOwnerWindowMs() (never below the floor or budget + margin: no configuration change makes an owner eligible earlier)."
+    },
+    "src/lib/repair-approval-client.ts": {
+      "from": "95bf4768a025dbfb8af20ebd3678e25f33d1bf6861c8519b0bad3cd160f28a2e",
+      "to": "0c05f8436e6eb11b492da97c20f969ad207d9d929bc38e0ef420f38a4d0dacd2",
+      "reason": "Status kinds saving / pending_verification; REPAIR_APPROVAL_RECHECK_ENDPOINT, the Check again label and recheckRepairApproval (one explicit request)."
+    }
+  },
+  "additions": {
+    "netlify/functions/repair-approval-recheck.ts": {
+      "to": "2e331414044724b90dd3ebcacec84cebd3fb6e3ea90a47f2d96d6af68872c3b0",
+      "reason": "R3 Check again: write session + origin + revocation + configuration + deadline; reverifyPending, then readRepairApproval (full validation) before \"checked\"; GHL GETs metered through readFetch; never a GHL write."
+    }
+  }
+}

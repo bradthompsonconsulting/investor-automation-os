@@ -21,7 +21,7 @@ const path = require('path');
 const APP = path.resolve(__dirname, '..');
 const readSrc = (rel) => fs.readFileSync(path.join(APP, rel), 'utf8');
 
-const FLOOR = 244;
+const FLOOR = 247;   // Captain 2026-11-25: +1 (the Seller price follow site); B15 SW findings 2026-11-30: +1 (the offer-draft restore site)
 let failures = 0;
 let checks = 0;
 
@@ -44,6 +44,8 @@ const dashboardTsx = readSrc('src/pages/Dashboard.tsx');
 const sellerCallTsx = readSrc('src/pages/SellerCallWorkspace.tsx');
 /** Block comments stripped -- for checks that must not false-positive on this page's own extensive doc comments discussing the very code patterns they check for (e.g. `humanAction:` appearing in prose). */
 const sellerCallTsxNoComments = sellerCallTsx.replace(/\/\*[\s\S]*?\*\//g, '');
+/** Captain walkthrough 2026-11-30: the Seller Position (counter) input lives in the Offer Strategy panel. */
+const offerPanelTsx = readSrc('src/components/OfferStrategyPanel.tsx');
 const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
 
 // ============================================================
@@ -114,7 +116,8 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
     && stickyWrapperFull.indexOf('<DealBar') < stickyWrapperFull.indexOf('<ReadinessBadge'),
     true);
   check('ReadinessBadge is a sibling element, not a prop of DealBar (still adjacent, not folded in)',
-    /<DealBar cells=\{dealBarCells\}(?: compact)? \/>/.test(stickyWrapperFull), true);
+    /* B15-26 (INV-134): DealBar may also take the spread status (colors the Spread figure); still no readiness prop. */
+    /<DealBar cells=\{dealBarCells\}(?: compact)?(?: spreadStatus=\{spreadStatus\})? \/>/.test(stickyWrapperFull), true);
 }
 
 // ============================================================
@@ -230,12 +233,25 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
   // "restore what a human already entered for THIS deal" from "IAOS
   // computed a value, or carried another deal's value forward."
   // Board 14-13 autosave: a fourth site restores the text Brad typed for THIS deal but had not saved, when he returns to it.
-  check('setSellerPositionInput is called from exactly four sites: its own input onChange, resume-clear, resume-restore, and the per-deal kept draft', (sellerCallTsx.match(/setSellerPositionInput\(/g) || []).length, 4);
+  // Captain 2026-11-25 (one "Seller price"): a fifth site follows the Seller price ON RECORD (the latest recorded entry,
+  // never a computed economics value), and only while the operator has no unsaved typing in the field.
+  check('setSellerPositionInput is called from exactly five sites: its own input onChange, resume-clear, resume-restore, the per-deal kept draft, and following the recorded Seller price', (sellerCallTsx.match(/setSellerPositionInput\(/g) || []).length, 5);
+  check('the follow site sets the field only from the recorded Seller price, and only when the field has no unsaved typing',
+    /const text = String\(sellerPriceNow\);/.test(sellerCallTsx) && /if \(spSig === null \|\| !autosave\.isDirty\(sp, spSig\)\) \{ setSellerPositionInput\(text\); autosave\.seed\(sp, text\); \}/.test(sellerCallTsx), true);
   // Board 14-13 (Bones): presence is checked explicitly, so a kept empty draft (a cleared value awaiting retry) is restored too.
   check('the kept-draft site restores only unsaved text typed for the same deal (never a derived value), including an empty draft', /if \(kept && kept\.sellerPosition !== null\) setSellerPositionInput\(kept\.sellerPosition\);/.test(sellerCallTsx) && !/if \(kept\?\.sellerPosition\)/.test(sellerCallTsx) && /sellerPosition: spSig !== null && autosave\.isDirty\(\{ \.\.\.prev, section: "seller-position" \}, spSig\) \? sellerPositionInput : null,/.test(sellerCallTsx), true);
-  check('setCurrentOfferInput is called from exactly four sites: its own input onChange, Cancel, resume-clear, and resume-restore (never a derived/computed economics value)', (sellerCallTsx.match(/setCurrentOfferInput\(/g) || []).length, 4);
+  // B15-30 guided navigation REVISE (3b19955d, Bones ACCEPT): a fifth site re-applies the Current Offer Brad typed for
+  // THIS deal and had not saved, from this browser's per-deal offer draft. It is operator-typed text, never a computed value.
+  check('setCurrentOfferInput is called from exactly five sites: its own input onChange, Cancel, resume-clear, resume-restore, and the per-deal unsaved offer draft (never a derived/computed economics value)', (sellerCallTsx.match(/setCurrentOfferInput\(/g) || []).length, 5);
+  check('the fifth site restores only the unsaved Current Offer kept for this deal in this browser (contactDraftStore, scope "offer"), never a derived value',
+    /const loaded = contactDraftStore\(\)\.load\(offerDraftId\);\s*if \(loaded\.ok && loaded\.draft && loaded\.draft\.values\.currentOffer\) setCurrentOfferInput\(loaded\.draft\.values\.currentOffer\);/.test(sellerCallTsx)
+      && /scope: "offer", env: CONFIG\.locationId, operator: draftOperator\(\), contactId: writeTarget\.contactId, opportunityId: writeTarget\.opportunityId/.test(sellerCallTsx), true);
   check('every setCurrentOfferInput call site sets it from the raw input event, "" (Cancel/resume-clear), or the resume decision\'s own restored value -- never a number literal or board8/expectedSpread-derived expression', !/setCurrentOfferInput\([^)"]*\.(target|value)[^)]*\+|setCurrentOfferInput\(\s*\d|setCurrentOfferInput\([^)]*board8|setCurrentOfferInput\([^)]*expectedSpread/.test(sellerCallTsx), true);
-  check('Seller Position input carries the negotiation-panel testid', /data-testid="negotiation-seller-position-input"/.test(sellerCallTsx), true);
+  // Captain walkthrough 2026-11-30: one entry point -- the Seller Position (counter) is the Offer Strategy input, bound to
+  // the same draft and change handler as the removed Negotiation box; Negotiation keeps no Seller price input.
+  check('Seller Position (counter) is the Offer Strategy input, bound to the same draft and change handler; Negotiation has no Seller price input',
+    /data-testid="os-counter"/.test(offerPanelTsx) && /counter=\{sellerPositionInput\}/.test(sellerCallTsxNoComments) && /onCounter=\{handleSellerPositionChange\}/.test(sellerCallTsxNoComments)
+    && !/data-testid="negotiation-seller-position-input"/.test(sellerCallTsx), true);
   check('Current Offer input carries the negotiation-panel testid', /data-testid="negotiation-current-offer-input"/.test(sellerCallTsx), true);
 }
 
@@ -279,7 +295,7 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
   // that deal's verified amount, so an unchanged blur issues no redundant PUT.
   check('the page applies decision.restoreCurrentOffer only when non-null, and seeds it into the save coordinator as the deal\'s verified amount', /if \(decision\.restoreCurrentOffer !== null\) \{\s*setCurrentOfferInput\(decision\.restoreCurrentOffer\);\s*if \(restoreOppId !== null\) offerSaves\.seed\(restoreOppId, Number\(decision\.restoreCurrentOffer\)\);\s*\}/.test(sellerCallTsxNoComments), true);
   check('the restore calls are positioned AFTER the clear block in source order (clear, then restore, never the reverse)', sellerCallTsxNoComments.indexOf('if (decision.clear)') !== -1 && sellerCallTsxNoComments.indexOf('if (decision.clear)') < sellerCallTsxNoComments.indexOf('if (decision.restoreSellerPosition'), true);
-  check('page imports useRef from react (required for the per-deal hydration guard)', /import \{ useEffect, useMemo, useRef, useState \} from "react"/.test(sellerCallTsx), true);
+  check('page imports useRef from react (required for the per-deal hydration guard)', /import \{[^}]*\buseRef\b[^}]*\} from "react"/.test(sellerCallTsx), true);   // 2026-11-25: the page also imports useCallback
   check('restored Current Offer needs no separate Expected Spread wiring -- it flows through the SAME computeExpectedSpread useMemo already keyed on currentOffer', /computeExpectedSpread\(\{ endBuyerMaxPrice: board8\.endBuyerMaxPrice, referenceKind: "current_offer", referencePrice: currentOffer \}\)/.test(sellerCallTsx), true);
   check('Target and Max remain sourced from board8 alone -- resume hydration adds no second Target/Max path', /[*]\s*0\.25|0\.25\s*[*]/.test(sellerCallTsx), false);
 }
@@ -355,7 +371,8 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
 // itself.
 // ============================================================
 {
-  check('page DOES assign a real readiness.humanAction, from its own B8-13 durable carrier, never from negotiationOverride', /humanAction:\s*readinessHumanAction/.test(sellerCallTsxNoComments), true);
+  check('page DOES assign a real readiness.humanAction, from its own B8-13 durable carrier, never from negotiationOverride', /humanAction:\s*repairApprovalUnknown \? \{ kind: "none" \} : readinessHumanAction,/.test(sellerCallTsxNoComments), true);
+  check('INV-141: only a loading or unreadable repair approval is unknown (a known conflict or unresolved save is not), and unknown never authorizes', /const repairApprovalUnknown: "loading" \| "failed" \| null = authorityForSelected === null \? "loading" : authorityForSelected\.kind === "unreadable" \? "failed" : null;/.test(sellerCallTsxNoComments), true);
   const readinessInputsSrc = fs.readFileSync(path.join(APP, 'src/lib/seller-call-readiness-inputs.ts'), 'utf8');
   check('seller-call-readiness-inputs.ts no longer hardcodes humanAction to none (B8-13 threads a real caller-supplied value)', /humanAction:\s*\{\s*kind:\s*"none"\s*\}/.test(readinessInputsSrc), false);
   check('NegotiationOverride is never passed into buildOfferReadinessInputs (a distinct concept from Offer Readiness evidence)', /buildOfferReadinessInputs\(\{[\s\S]{0,400}negotiationOverride/.test(sellerCallTsx), false);
@@ -389,7 +406,7 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
   check('Approve is only ever attempted when readiness.status is already OFFER_READY (never elevates)', /kind === "approved" && readiness\.status !== "OFFER_READY"/.test(sellerCallTsxNoComments), true);
   check('handleReadinessDecision writes through formatReadinessHumanActionNote, the same carrier as everywhere else', /formatReadinessHumanActionNote\(/.test(sellerCallTsxNoComments), true);
 
-  check('readiness now threads propertyIdentityConfirmed/transactionAssumptionsRecorded/sellerPricePositionRecorded/humanAction into buildOfferReadinessInputs together', /propertyIdentityConfirmed:[\s\S]{0,400}humanAction:\s*readinessHumanAction/.test(sellerCallTsxNoComments), true);
+  check('readiness now threads propertyIdentityConfirmed/transactionAssumptionsRecorded/sellerPricePositionRecorded/humanAction into buildOfferReadinessInputs together', /propertyIdentityConfirmed:[\s\S]{0,400}humanAction:\s*repairApprovalUnknown \? \{ kind: "none" \} : readinessHumanAction,/.test(sellerCallTsxNoComments), true);
 }
 
 // ============================================================
@@ -471,8 +488,10 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
     // handed to lib/seller-call-accept-writes.ts, still exactly ghl.notes.create.
     // Board 14-13 autosave: Transaction assumptions and the price each keep one save; the refusal and Seller Position
     // add one each (twelve - 2 + 4), all still exactly ghl.notes.create.
-    'ghl.notes.create now has exactly fourteen call sites in the actual code (Board 14-13 autosave: refusal and Seller Position saves added), never a fifteenth',
-    (sellerCallTsxNoComments.match(/ghl\.notes\.create\(/g) || []).length, 14,
+    // Repairs approval (20af239e, Jess ruling D1-D4, Captain GO, Bones ACCEPT 2026-11-20): a fifteenth -- the Repairs
+    // panel's one Confirm of the amount shown, after a fresh read of the deal (confirmed_existing approval note).
+    'ghl.notes.create now has exactly fifteen call sites in the actual code (repairs approval: the Repairs Confirm note added), never a sixteenth',
+    (sellerCallTsxNoComments.match(/ghl\.notes\.create\(/g) || []).length, 15,
   );
   const forbiddenAlwaysForOverride = [
     'setApprovedArv', 'setEstimatedRepairs', 'saveUnderwritingFields', 'setAskingPrice',
@@ -606,7 +625,13 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
 // `repair_estimate`, B8-02's own finding that it has no writer).
 // ============================================================
 {
-  check('page derives repairsSourceIsApprovalGated from oppValues.repairs.kind, not from known.repairs presence', /repairsSourceIsApprovalGated\s*=\s*oppValues\.repairs\.kind\s*!==\s*"value"/.test(sellerCallTsx), true);
+  // Repairs approval (20af239e, Bones ACCEPT 2026-11-20) supersedes the 2026-09-05 source test: the shared rule
+  // (lib/repair-approval-ledger repairApprovalState) decides; a deal total counts only with matching approval evidence,
+  // the legacy Contact seed stays approved. Still never from mere presence of a repair amount.
+  check('page derives repairsSourceIsApprovalGated only from the shared repair-approval rule (repairApprovalState(...).kind === "approved"), not from known.repairs presence',
+    /const repairApproval: RepairApprovalState \| null = authorityForSelected === null \? null : repairApprovalState\(\{/.test(sellerCallTsxNoComments)
+      && /const repairsSourceIsApprovalGated = repairApproval !== null && repairApproval\.kind === "approved";/.test(sellerCallTsxNoComments)
+      && !/repairsSourceIsApprovalGated\s*=[^;]*(known\.repairs|facts\.repairs|oppValues\.repairs)/.test(sellerCallTsxNoComments), true);
   check('page passes repairsApprovalProven through to buildOfferReadinessInputs', /repairsApprovalProven:\s*pipeline\.repairsSourceIsApprovalGated/.test(sellerCallTsx), true);
   check('page no longer derives repairsCondition from known.repairs !== null alone (that logic now lives only in seller-call-readiness-inputs.ts)', /repairsCondition\s*:\s*Board8EvidenceLevel\s*=\s*args\.known\.repairs\s*!==\s*null\s*\?\s*"SUPPORTED"/.test(sellerCallTsx), false);
   check('Repairs panel text distinguishes an approval-gated total from an unverified one', /repairsSourceIsApprovalGated\s*\?\s*`Approved:/.test(sellerCallTsx), true);
@@ -633,7 +658,7 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
 // default.
 // ============================================================
 {
-  check('page still renders ReadinessBadge unconditionally on a resolved board8 (Offer Ready untouched by Agreement Reached)', /\{readiness \? <ReadinessBadge readiness=\{readiness\}(?: compact)? \/> : null\}/.test(sellerCallTsx), true);
+  check('page still renders ReadinessBadge unconditionally on a resolved board8 (Offer Ready untouched by Agreement Reached)', /\{newOfferReadiness \? <ReadinessBadge readiness=\{latestOutcome\?\.kind === "accept" \? readiness! : newOfferReadiness\} compact \/> : null\}/.test(sellerCallTsx) && /const newOfferReadiness = useMemo\(\(\) => readinessForNewOffer\(readiness, offerSales\.reason\)/.test(sellerCallTsx), true);
   check('page renders a dedicated Agreement Reached banner', /data-testid="agreement-reached-banner"/.test(sellerCallTsx), true);
   check('the Agreement Reached banner is gated on latestOutcome?.kind === "accept", never rendered unconditionally', /latestOutcome\?\.kind === "accept" \?[\s\S]{0,200}data-testid="agreement-reached-banner"/.test(sellerCallTsx), true);
   check('the banner text explicitly distinguishes Agreement Reached from Under Contract', /not yet Under Contract/.test(sellerCallTsx), true);
@@ -673,14 +698,19 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
     && /saveTransactionAssumptions\(\{ titleNone: e\.target\.checked \}\)/.test(sellerCallTsxNoComments), true);
   check('transaction assumptions saves the v2 record through the existing sanctioned write',
     /formatTransactionAssumptionsNoteV2\(\{ opportunityId: t\.opportunityId, at, operator: null, \.\.\.draft\.fields \}\);\s*await ghl\.notes\.create\(t\.contactId, note\);/.test(sellerCallTsxNoComments), true);
-  check('the price saves on leave and on Enter; a blank price writes nothing unless it is a pending refusal, which typing cancels',
-    /onBlur=\{\(e\) => \{ if \(isLifecycleBlur\(e\.currentTarget\)\) return; saveSellerPricePosition\(\); \}\}/.test(sellerCallTsxNoComments)
-    && /onKeyDown=\{saveOnEnter\(saveSellerPricePosition\)\}/.test(sellerCallTsxNoComments)
+  // Captain walkthrough 2026-11-30: the price is entered only at Price expectations (an explicit Confirm & Next); the
+  // Deal tools card has no price input and keeps the one-click refusal; a blank price still writes nothing unless it is a
+  // pending refusal.
+  check('the price has no Deal tools input (entered at Price expectations, Confirm & Next); a blank price writes nothing unless it is a pending refusal; the refusal stays one click',
+    !/data-testid="seller-price-position-input"/.test(sellerCallTsx) && /data-testid="seller-price-go-price"/.test(sellerCallTsxNoComments)
     && /if \(sellerPricePositionInput\.trim\(\) === ""\) \{\s*(?:\/\/[^\n]*\n\s*)?return \{ signature: sellerPriceRefusalPending \? "refused" : null/.test(sellerCallTsx)
-    && /onChange=\{\(e\) => \{ setSellerPricePositionInput\(e\.target\.value\); setSellerPriceRefusalPending\(false\); \}\}/.test(sellerCallTsxNoComments), true);
+    && /onClick=\{recordSellerPriceRefused\}/.test(sellerCallTsxNoComments), true);
+  // Captain 2026-11-30: the same guarded handlers, now on the counter -- a window/lifecycle blur never saves; Enter never
+  // fires while composing.
   check('Seller Position saves on leave and on Enter into its own ledger, independent of any outcome',
-    /onBlur=\{\(e\) => \{ if \(isLifecycleBlur\(e\.currentTarget\)\) return; saveSellerPosition\(\); \}\}/.test(sellerCallTsxNoComments)
-    && /onKeyDown=\{saveOnEnter\(saveSellerPosition\)\}/.test(sellerCallTsxNoComments)
+    /onCounterBlur=\{\(e\) => \{ if \(isLifecycleBlur\(e\.currentTarget\)\) return; saveSellerPosition\(\); \}\}/.test(sellerCallTsxNoComments)
+    && /onCounterKeyDown=\{saveOnEnter\(saveSellerPosition\)\}/.test(sellerCallTsxNoComments)
+    && /data-testid="os-counter"[\s\S]{0,400}?onBlur=\{p\.onCounterBlur\}/.test(offerPanelTsx) && /data-testid="os-counter"[\s\S]{0,500}?onKeyDown=\{p\.onCounterKeyDown\}/.test(offerPanelTsx)
     && /formatSellerPositionNote\(\{ opportunityId: t\.opportunityId, at, operator: null, kind: "value", value: Number\(signature\) \}\)/.test(sellerCallTsxNoComments), true);
   // B15-03 slice C (Bones ACCEPT 216b59e): with Save at Summary enabled, three sections join the Save plan and never
   // write on their own (`if (!t || saveEnabled) return;`); the refusal button's own guard is `requestSellerPriceRefused`'s
@@ -700,7 +730,10 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
     && !/<textarea[^>]*saveOnEnter/.test(sellerCallTsxNoComments), true);
   check('while the selected seller loads, every autosaved field and the refusal are locked, with a loading notice',
     /const sellerLoading = \(screen\.state === "resolved" \|\| screen\.state === "unresolved"\) && writeTarget === null;/.test(sellerCallTsxNoComments)
-    && (sellerCallTsxNoComments.match(/disabled=\{sellerLoading\}/g) || []).length === 6
+    // Captain 2026-11-30: two of the six (the removed Seller price boxes) are gone; the counter and the price field are
+    // not rendered while a seller loads (the conversation's panels and deal binding require !sellerLoading).
+    && (sellerCallTsxNoComments.match(/disabled=\{sellerLoading\}/g) || []).length === 4
+    && /panels=\{writeTarget && !sellerLoading/.test(sellerCallTsxNoComments) && /dealKey=\{writeTarget && !sellerLoading/.test(sellerCallTsxNoComments)
     && (sellerCallTsxNoComments.match(/disabled=\{sellerLoading \|\| (?:transactionStructureNone|closingPossessionNone|titleComplicationsNone)\}/g) || []).length === 3
     && /disabled=\{sellerLoading \|\| priceStatus\.kind === "saving"\}/.test(sellerCallTsxNoComments)
     && /\{sellerLoading \? \(\s*<div role="status" data-testid="seller-call-loading-seller"/.test(sellerCallTsxNoComments), true);
@@ -728,7 +761,7 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
 // checklist identity, and legacy v1 display.
 // ============================================================
 {
-  check('pipeline now exposes the resolved UnderwritingInputs (needed for the deal-economics inputs snapshot)', /return \{ result: computeUnderwriting\(inputs\), facts, assignment: inputs\.assignment, inputs, issues, computeError: null, repairsSourceIsApprovalGated \}/.test(sellerCallTsxNoComments), true);
+  check('pipeline now exposes the resolved UnderwritingInputs (needed for the deal-economics inputs snapshot)', /return \{ result: computeUnderwriting\(inputs\), facts, assignment: inputs\.assignment, inputs, issues, computeError: null, repairsSourceIsApprovalGated, repairApproval \}/.test(sellerCallTsxNoComments), true);
   check('liveReadinessEvidenceSnapshot.dealEconomics includes inputs via buildDealEconomicsInputsSnapshot, in BOTH the calculated and unavailable branches', (sellerCallTsxNoComments.match(/inputs: buildDealEconomicsInputsSnapshot\(pipeline\.inputs\)/g) || []).length, 2);
 
   check('a durable invalidation-write effect exists', /useEffect\(\(\) => \{[\s\S]{0,2200}formatReadinessDecisionInvalidationNote/.test(sellerCallTsxNoComments), true);
@@ -792,7 +825,14 @@ const dealBarTs = readSrc('src/lib/seller-call-deal-bar.ts');
   }, { accept: true, followUp: true, pass: true });
   // Jess Gate correction, 2026-09-06: Accept must not become available on
   // a Current Offer alone -- Offer Readiness must ALSO be OFFER_READY.
-  check('Accept confirm is disabled when no Current Offer has been entered OR Offer Readiness is not OFFER_READY', /disabled=\{recordingOutcome !== null \|\| currentOffer === null \|\| readiness\?\.effectiveStatus !== "OFFER_READY"\}/.test(sellerCallTsx), true);
+  /* Seller Workspace Part 3 (plan G7): the Accept gate moved into lib/offer-strategy.ts acceptAvailability -- the SAME two
+     conditions (a Current Offer, effectiveStatus OFFER_READY) plus an above-Max offer awaiting its acknowledgement. */
+  const offerStrategyTs = fs.readFileSync(path.join(APP, 'src/lib/offer-strategy.ts'), 'utf8');
+  check('Accept confirm is disabled when no Current Offer has been entered OR Offer Readiness is not OFFER_READY',
+    /disabled=\{recordingOutcome !== null \|\| !acceptNow\.available\}/.test(sellerCallTsx)
+    && /const acceptBase = acceptAvailability\(\{ currentOffer, readiness, aboveMax: aboveMaxPending \}\);\s*const acceptNow = acceptSalesReason \? \{ available: false, reasons: \[\.\.\.acceptBase\.reasons, acceptSalesReason\] \} : acceptBase;/.test(sellerCallTsx)
+    && /if \(input\.currentOffer === null\) reasons\.push/.test(offerStrategyTs)
+    && /const ready = r\.effectiveStatus === "OFFER_READY"/.test(offerStrategyTs), true);
   check('the Accept gate reads readiness.effectiveStatus, never the raw readiness.status -- a legitimate human OVERRIDDEN result still resolves effectiveStatus to OFFER_READY and must still unlock Accept', /readiness\?\.effectiveStatus !== "OFFER_READY"/.test(sellerCallTsx) && !/readiness\?\.status !== "OFFER_READY"/.test(sellerCallTsx), true);
   check('page renders a truthful not-yet-Offer-Ready explanation distinct from the missing-Current-Offer message', /data-testid="call-outcome-accept-not-ready"/.test(sellerCallTsx), true);
   check('the not-ready explanation only renders when a Current Offer IS present but readiness is not OFFER_READY (never masking the missing-offer message)', /currentOffer === null[\s\S]{0,400}readiness\?\.effectiveStatus !== "OFFER_READY"[\s\S]{0,120}data-testid="call-outcome-accept-not-ready"/.test(sellerCallTsxNoComments), true);

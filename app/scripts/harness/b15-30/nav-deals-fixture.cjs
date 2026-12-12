@@ -12,6 +12,10 @@
  *            Contract Ready checklist COMPLETE, Current Offer EMPTY, and no seller's price recorded (which is why the
  *            release's Guided Next sent Brad to the seller's price). Expected: "Next: open Contract Ready".
  *
+ * Repairs approval (Captain D5, 2026-11-20; Board 15-30 integration 2026-11-21): each deal's $40,000 repair total ALSO
+ * carries the Underwriting approval note an Approve writes (iaos-repair-approval-v1, underwriting_approve, same deal and
+ * amount), so it reads approved and the resume points above hold under the shared approval rule.
+ *
  * EVERY write is refused (409 not_sent) and counted: navigation must make none.
  */
 const path = require('node:path');
@@ -21,6 +25,7 @@ const { getConfig } = require(path.join(APP, 'shared/ghl-config.ts'));
 const { formatArvApprovalNote } = require(path.join(APP, 'src/lib/arv-persist.ts'));
 const { formatPropertyIdentityConfirmationNote, formatTransactionAssumptionsNote, formatSellerPricePositionNote, formatContractReadyChecklistNote } = require(path.join(APP, 'src/lib/seller-call-readiness-carriers.ts'));
 const { formatOutcomeNote } = require(path.join(APP, 'src/lib/seller-call-outcome.ts'));
+const { formatRepairApprovalNote } = require(path.join(APP, 'src/lib/repair-approval-ledger.ts'));
 
 const CONFIG = getConfig('test');
 const N = 'fixtureNavContact';
@@ -43,6 +48,7 @@ function dealNotes(opp, tag, { sellerPrice }) {
     n('identity', formatPropertyIdentityConfirmationNote({ opportunityId: opp, at: '2026-11-18T15:01:00.000Z', operator: null, status: 'confirmed', address: DISPLAY }), '2026-11-18T15:01:00.000Z'),
     n('transaction', formatTransactionAssumptionsNote({ opportunityId: opp, at: '2026-11-18T15:02:00.000Z', operator: null,
       transactionStructure: { kind: 'value', value: 'Assignment of contract' }, closingPossession: { kind: 'value', value: 'Close in 30 days; vacant at closing' }, titleComplications: { kind: 'none' } }), '2026-11-18T15:02:00.000Z'),
+    n('repairs-approval', formatRepairApprovalNote({ opportunityId: opp, amount: 40000, kind: 'underwriting_approve', at: '2026-11-18T15:04:00.000Z', operator: null }), '2026-11-18T15:04:00.000Z'),
     ...(sellerPrice ? [n('price', formatSellerPricePositionNote({ opportunityId: opp, at: '2026-11-18T15:03:00.000Z', operator: null, kind: 'price', price: 425000 }), '2026-11-18T15:03:00.000Z')] : []),
   ];
 }

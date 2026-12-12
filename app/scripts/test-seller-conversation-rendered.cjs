@@ -11,11 +11,12 @@
  * Checks:
  *   A. Openings: Cold / Inbound / Follow-up each show their line with the
  *      contact's first name and street.
- *   B. Never blocking: Next walks the opening and all nine questions with every
- *      answer blank; Previous returns; jump by the side list to any question;
- *      Skip and Seller doesn't know mark and move on; Return to unanswered goes
- *      to the next Unanswered/Skipped question; Next is never disabled before
- *      the last question.
+ *   B. Never blocking: Next walks the opening and all ten steps (Version 3 order,
+ *      Plan v3 Part 1) with every answer blank -- Address and Price advance with
+ *      nothing to save -- and from Price opens Property Condition; Previous
+ *      returns (Price -> the last seller question); jump by the side list to any
+ *      question; Skip and Seller doesn't know mark and move on; Return to
+ *      unanswered goes to the next Unanswered/Skipped question.
  *   C. Statuses: On Record exactly where the fixture has a record, Unanswered
  *      elsewhere (never zero/false/assumed); Draft after typing; the existing
  *      answers are shown with their source; the seller's stated price and the
@@ -111,20 +112,21 @@ function extraAnswer(req) {
 const json = (status, body) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
 const watchdog = setTimeout(() => { console.error('FAIL  did not finish within 12 minutes'); process.exit(1); }, 12 * 60_000);
 
-const FLOOR = 140;   // Release 15-B step 92: the 80 px check is replaced by five compact-layout contract checks
+const FLOOR = 139;   // Release 15-B step 92: the 80 px check is replaced by five compact-layout contract checks; Captain 2026-11-25: eight steps walked
 const TARGET = '/src/components/SellerConversation.tsx';
 const PAGE = '/src/pages/SellerCallWorkspace.tsx';
 /* [file, from, to]: each `from` must occur exactly once in its file. */
 const MUTATIONS = {
   // An answer becomes required to advance.
-  requireanswer: [[TARGET, 'onClick={() => go(d.current + 1)} disabled={d.current === QUESTIONS.length - 1}',
-    'onClick={() => go(d.current + 1)} disabled={d.current === QUESTIONS.length - 1 || statuses[d.current] === "unanswered"}']],
+  requireanswer: [[TARGET, 'onClick={() => { void forward(); }} disabled={busy}',
+    'onClick={() => { void forward(); }} disabled={busy || statuses[d.current] === "unanswered"}']],
   // Moving writes to GHL.
-  writeonnext: [[TARGET, 'const go = (i: number) => update((p) => moveTo(p, i));',
-    'const go = (i: number) => { void fetch("/.netlify/functions/ghl-write", { method: "POST", body: "{}" }); update((p) => moveTo(p, i)); };']],
+  // 2026-11-25: every move goes through navigate() (it records the back history).
+  writeonnext: [[TARGET, '    setMsg(null); setView(target.view);\n    if (to.current !== undefined) update((p) => moveTo(p, target.current));',
+    '    void fetch("/.netlify/functions/ghl-write", { method: "POST", body: "{}" }); setMsg(null); setView(target.view);\n    if (to.current !== undefined) update((p) => moveTo(p, target.current));']],
   // Moving discards drafts.
-  dropdrafts: [[TARGET, 'const go = (i: number) => update((p) => moveTo(p, i));',
-    'const go = (i: number) => update((p) => ({ ...moveTo(p, i), answers: {} }));']],
+  dropdrafts: [[TARGET, '    if (to.current !== undefined) update((p) => moveTo(p, target.current));',
+    '    if (to.current !== undefined) update((p) => ({ ...moveTo(p, target.current), answers: {} }));']],
   // Bones P2-3 wrong-key control: drafts in one shared store under one key, surviving a remount -- they leak across deals.
   sharedkey: [[TARGET, 'const [drafts, setDrafts] = useState<Record<string, ConversationDraft>>({});',
     'const [, force] = useState(0); const G = globalThis as unknown as { __scShared?: Record<string, ConversationDraft> }; const drafts = (G.__scShared ??= {}); const setDrafts = (fn: (all: Record<string, ConversationDraft>) => Record<string, ConversationDraft>) => { G.__scShared = fn(G.__scShared ?? {}); force((n) => n + 1); };'],
@@ -136,15 +138,16 @@ const MUTATIONS = {
   // (recapsaved, the Bones P2-2 control on the old Saved/Draft recap, is retired with that recap: the Captain's
   //  2026-11-03 C8 ruling replaced it with the read-only call note, covered by the three controls below.)
   // Slice A P2 (Bones, f919d3f): the Summary leaves General notes out of the call note.
-  summarymissing: [[TARGET, '{note.map((row) => (\n                  <li key={row.id} data-testid={`sc-summary-note-${row.id}`}>', '{note.filter((row) => row.kind !== "general").map((row) => (\n                  <li key={row.id} data-testid={`sc-summary-note-${row.id}`}>']],
+  // Plan v3 Part 1: the read-back renders General notes as its own last row; the mutation drops it.
+  summarymissing: [[TARGET, '                <li data-testid="sc-summary-note-general">\n                  <strong>General notes</strong>\n                  <div className="sc-summary-answer" data-testid="sc-summary-answer">{d.notes}</div>\n                </li>\n', '']],
   // Slice A P2: the Summary prints "Unanswered" for a blank answer.
   summaryunanswered: [[TARGET, '<span className="sc-muted">{x.label}:</span> {x.value}', '<span className="sc-muted">{x.label}:</span> {x.value || "Unanswered"}']],
   // Slice A P2: the Summary reads a different (empty) copy instead of the shared draft.
-  summarystale: [[TARGET, '  const note = noteFor(d);', '  const note = noteFor(d);\n  const staleNote = noteFor(EMPTY_CONVERSATION);'], [TARGET, '{note.map((row) => (\n                  <li key={row.id} data-testid={`sc-summary-note-${row.id}`}>', '{staleNote.map((row) => (\n                  <li key={row.id} data-testid={`sc-summary-note-${row.id}`}>']],
+  summarystale: [[TARGET, '  const readBack = readBackFor(shown);', '  const readBack = readBackFor(shown);\n  const staleBack = readBackFor(EMPTY_CONVERSATION);'], [TARGET, '{readBack.map((row) => (', '{staleBack.map((row) => (']],
   // Slice A: the Call notes edit a separate copy (not the card's draft state).
-  notesdiverge: [[TARGET, 'onChange={(v) => update((p) => withField(p, row.id, f.id, v))} />', 'onChange={() => {}} />']],
+  notesdiverge: [[TARGET, 'onChange={(v) => update((p) => withField(p, bucketOf(step, f), f.id, v))} />', 'onChange={() => {}} />']],
   // Slice A: GHL-backed controls stop saying NOT SAVED.
-  unsavedlabel: [[TARGET, '<span className="sc-ghl-unsaved">NOT SAVED</span>', '']],
+  unsavedlabel: [[TARGET, '<span className="sc-ghl-unsaved">NOT SAVED</span>', '<span className="sc-ghl-unsaved"></span>']],   // Plan v3 Part 1: the label sits in a ternary branch, so it is emptied, not removed
   // Slice A: a Call-notes heading no longer opens its question.
   // Release 15-B step 92 layout controls (each must fail a named SA layout check, not merely change a height):
   // the compact strip renders with its non-compact padding.
@@ -157,7 +160,7 @@ const MUTATIONS = {
   layoutobstruct: [[PAGE, 'borderRadius: "10px", marginBottom: compact ? "6px" : "16px",', 'borderRadius: "10px", marginBottom: compact ? "-70px" : "16px",']],
   // cells too wide: more than two rows at 1440x900.
   layoutrows: [[PAGE, 'minWidth: compact ? "96px" : "128px"', 'minWidth: compact ? "330px" : "128px"']],
-  headingnav: [[TARGET, 'aria-current={i === d.current ? "step" : undefined} onClick={() => go(i)}>\n                  {row.heading}', 'aria-current={i === d.current ? "step" : undefined} onClick={() => {}}>\n                  {row.heading}']],
+  headingnav: [[TARGET, 'aria-current={view === null && i === d.current ? "step" : undefined} onClick={() => go(i)}>\n                  {i === 0 ? step.title', 'aria-current={view === null && i === d.current ? "step" : undefined} onClick={() => {}}>\n                  {i === 0 ? step.title']],
 };
 const MUTATION = process.env.SC_CONV_MUTATION || '';
 if (MUTATION && !MUTATIONS[MUTATION]) { console.error(`FAIL  unknown SC_CONV_MUTATION ${MUTATION}`); process.exit(2); }
@@ -177,7 +180,9 @@ function check(name, ok, detail) {
   else { failures += 1; console.log(`FAIL  ${name}${detail === undefined ? '' : ` -- ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`}`); }
 }
 
-const ORDER = ['opening', 'address', 'ownership', 'occupancy', 'reason', 'timing', 'price', 'asis', 'condition', 'summary'];
+/* Seller Workspace Plan v3 Part 1: the Version 3 order (Reason, As-is and Summary kept; Price expectations last, its own activity). */
+/* Captain corrections 2026-11-25: Owner folded into the Opening ("Speaking with"), Who else decides removed, Price before Summary. */
+const ORDER = ['opening', 'goal', 'reason', 'address', 'complications', 'condition', 'asis', 'price', 'summary'];
 
 async function main() {
   const { createServer } = await import('vite');
@@ -252,7 +257,7 @@ async function main() {
     const say = async () => (await tid(page, 'sc-say').textContent()).trim();
     check('A: the card starts on the Opening with Cold Outreach selected', (await cardQ(page)) === 'opening' && (await tid(page, 'sc-opening-cold').getAttribute('aria-pressed')) === 'true');
     const cold = await say();
-    check('A: Cold opening line with first name and street', cold.includes('Hey Ready, this is Brad Thompson.') && cold.includes('calling about your property on 123 Fixture Ln.') && cold.includes('Have you ever considered selling it?'), cold);
+    check('A: Cold opening line with first name and street', cold.includes('Hey Ready, this is Brad Thompson.') && cold.includes('calling about your property on 123 Fixture Ln.') && cold.includes('Are you the owner and have you ever considered selling it?'), cold);   // Captain 2026-11-25
     await press(page, 'sc-opening-inbound');
     const inbound = await say();
     check('A: Inbound opening line', inbound.includes('following up on your inquiry about selling your property on 123 Fixture Ln.') && inbound.includes('What are you hoping to accomplish with the sale?'), inbound);
@@ -262,8 +267,10 @@ async function main() {
     check('A: the line is labelled a Test candidate', (await tid(page, 'sc-source').textContent()).includes('Rev 6 Test candidate'));
     await press(page, 'sc-opening-cold');
 
-    // C. statuses before anything is typed (fixture: identity, transaction, price, repairs on record; no occupancy)
-    const EXPECT = { opening: 'Unanswered', address: 'On Record', ownership: 'On Record', occupancy: 'Unanswered', reason: 'Unanswered', timing: 'On Record', price: 'On Record', asis: 'Unanswered', condition: 'On Record', summary: 'On Record' };
+    // C. statuses before anything is typed (fixture: identity, transaction, price, repairs on record; no occupancy).
+    // Version 3: the recorded closing/possession shows on "goal" (timing is asked there); title complications on "complications".
+    // 2026-11-25: the Opening's "Speaking with" default ("Owner (default, not confirmed)") is not an answer; the prefilled address is not one either.
+    const EXPECT = { opening: 'Unanswered', goal: 'On Record', reason: 'Unanswered', address: 'On Record', complications: 'On Record', condition: 'On Record', asis: 'Unanswered', price: 'On Record', summary: 'On Record' };
     const got = {};
     for (const q of ORDER) got[q] = (await statusOf(page, q)).trim();
     check('C: statuses are On Record exactly where the fixture has a record, Unanswered elsewhere', JSON.stringify(got) === JSON.stringify(EXPECT), got);
@@ -277,22 +284,29 @@ async function main() {
         await press(page, 'sc-next');
       }
     }
-    check('B: Next walked the opening and all nine questions in order', JSON.stringify(seen) === JSON.stringify(ORDER), seen);
-    check('B: Next is disabled only on the last question', !(await tid(page, 'sc-next').isEnabled()));
+    check('B: Next walked the opening and all eight steps in the 2026-11-25 order (the prefilled Address, already confirmed, and the blank Price advance with nothing to save)', JSON.stringify(seen) === JSON.stringify(ORDER), seen);
+    // Captain 2026-11-25: Summary is last; its Next opens the Property Condition activity, whose Previous returns to Summary.
+    await press(page, 'sc-next');
+    check('B: on the last question (Summary), Next opens the Property Condition activity', (await tid(page, 'sc-activity-card').getAttribute('data-activity').catch(() => null)) === 'condition');
     await press(page, 'sc-prev');
-    check('B: Previous goes back one question', (await cardQ(page)) === 'condition');
+    const backTo = await cardQ(page);
+    await press(page, 'sc-prev');
+    check('B: Previous goes back (Property Condition -> Summary -> Price)', backTo === 'summary' && (await cardQ(page)) === 'price', { backTo });
     await press(page, 'sc-nav-reason');
     check('B: jumping from the list opens that question', (await cardQ(page)) === 'reason');
     await press(page, 'sc-skip');
-    check('B: Skip marks the question Skipped and moves on', (await statusOf(page, 'reason')).trim() === 'Skipped' && (await cardQ(page)) === 'timing');
+    check('B: Skip marks the question Skipped and moves on', (await statusOf(page, 'reason')).trim() === 'Skipped' && (await cardQ(page)) === 'address');
     await press(page, 'sc-nav-asis');
     await press(page, 'sc-dont-know');
-    check('B: Seller doesn\'t know marks it and moves on', (await statusOf(page, 'asis')).trim() === "Seller doesn't know" && (await cardQ(page)) === 'condition');
-    await press(page, 'sc-nav-ownership');
+    check('B: Seller doesn\'t know marks it and moves on', (await statusOf(page, 'asis')).trim() === "Seller doesn't know" && (await cardQ(page)) === 'price');
+    await press(page, 'sc-nav-goal');
     await press(page, 'sc-return-open');
-    check('B: Return to unanswered goes to the next Unanswered question (Occupancy)', (await cardQ(page)) === 'occupancy');
+    check('B: Return to unanswered goes to the next Skipped/Unanswered question (Reason, skipped)', (await cardQ(page)) === 'reason');
     await press(page, 'sc-return-open');
-    check('B: then to the Skipped one (Reason)', (await cardQ(page)) === 'reason');
+    const wrapped = await cardQ(page);
+    await press(page, 'sc-return-open');
+    // Captain amendment 2026-11-25: moving forward never records "Owner" -- the untouched Opening stays Unanswered.
+    check('B: then wraps to the Unanswered Opening (Next did not record "Owner"), then Reason again', wrapped === 'opening' && (await cardQ(page)) === 'reason' && (await statusOf(page, 'opening')).trim() === 'Unanswered', { wrapped });
     await press(page, 'sc-nav-asis');
     await press(page, 'sc-clear-mark');
     check('B: a mark can be cleared (back to Unanswered)', (await statusOf(page, 'asis')).trim() === 'Unanswered');
@@ -300,11 +314,12 @@ async function main() {
     // C. existing answers + sources
     await press(page, 'sc-nav-price');
     const priceRecord = await tid(page, 'sc-on-record').textContent();
-    check('C: Price shows the seller price position and its source', priceRecord.includes('Seller price position: $425,000') && priceRecord.includes('Seller price position note'), priceRecord);
+    // Captain 2026-11-25: one operator label, "Seller price"; the source names the record it came from.
+    check('C: Price shows the Seller price and its source', priceRecord.includes('Seller price: $425,000') && priceRecord.includes('Seller price (conversation)'), priceRecord);
     check('C: the seller\'s stated price is not shown as the asking price', !/Asking price: \$425,000/.test(priceRecord), priceRecord);
-    await press(page, 'sc-nav-timing');
+    await press(page, 'sc-nav-goal');
     const timingRecord = await tid(page, 'sc-on-record').textContent();
-    check('C: Timing shows the recorded closing/possession with its source', timingRecord.includes('Close in 30 days; vacant at closing') && timingRecord.includes('Transaction assumptions note'), timingRecord);
+    check('C: "What the seller wants" (where timing is asked) shows the recorded closing/possession with its source', timingRecord.includes('Close in 30 days; vacant at closing') && timingRecord.includes('Transaction assumptions note'), timingRecord);
     await press(page, 'sc-nav-address');
     const addrRecord = await tid(page, 'sc-on-record').textContent();
     check('C: Address shows the contact address and the identity confirmation, each with a source', addrRecord.includes('123 Fixture Ln') && addrRecord.includes('GHL contact address') && addrRecord.includes('Property identity note'), addrRecord);
@@ -316,7 +331,7 @@ async function main() {
 
     // D. drafts
     const taBefore = await page.evaluate(() => [...document.querySelectorAll('[data-testid="transaction-closing-input"],[data-testid="seller-price-position-input"],[data-testid="negotiation-seller-position-input"]')].map((e) => e.value));
-    const DRAFTS = [['reason', 'reason', 'Inherited the house; carrying costs'], ['price', 'amount', '410000'], ['ownership', 'owners', 'Ready and a sibling'], ['summary', 'next', 'Send numbers Friday']];
+    const DRAFTS = [['reason', 'reason', 'Inherited the house; carrying costs'], ['price', 'amount', '410000'], ['complications', 'complications', 'Estate paperwork pending'], ['summary', 'next', 'Send numbers Friday']];
     for (const [q, f, v] of DRAFTS) {
       await press(page, `sc-nav-${q}`);
       await tid(page, `sc-field-${q}-${f}`).fill(v, { timeout: 4000 }).catch(() => log.blockedClicks.push(`fill ${q}`));
@@ -325,25 +340,32 @@ async function main() {
     await tid(page, 'sc-field-price-amount').press('Enter');
     await tid(page, 'sc-field-price-amount').press('Tab');
     await tid(page, 'sc-call-notes').fill('Seller prefers mornings. Dog on site.');
-    await press(page, 'sc-nav-occupancy');
+    await press(page, 'sc-nav-goal');
     await tid(page, 'sc-field-occupancy-occupancy').selectOption('Tenant Occupied');
     for (let i = 0; i < 22; i++) await press(page, i % 2 ? 'sc-prev' : 'sc-next');
     await press(page, 'seller-call-notes-toggle');
     await page.getByTestId('view-full-script').click().catch(() => {});
     await page.waitForTimeout(300);
     await press(page, 'seller-call-notes-toggle');
+    /* Seller Workspace layout (Captain 2026-11-30): the second Notes press now closes the history it opened (it no longer
+       flips to the Call Notes drawer while a side panel narrows the page); the Full Script is closed too, so Call Notes is
+       back beside the work for the reads below. The drafts must survive all of it, as before. */
+    await page.getByTestId('full-script-close').click().catch(() => {});
+    await page.waitForTimeout(300);
     const kept = [];
     for (const [q, f, v] of DRAFTS) {
       await press(page, `sc-nav-${q}`);
       kept.push((await tid(page, `sc-field-${q}-${f}`).inputValue()) === v);
     }
     check('D: four typed draft answers survive 22 moves and the side panels', kept.every(Boolean), kept);
-    await press(page, 'sc-nav-occupancy');
+    await press(page, 'sc-nav-goal');
     check('D: the occupancy choice survives as a draft', (await tid(page, 'sc-field-occupancy-occupancy').inputValue()) === 'Tenant Occupied');
     check('D: Call notes survive every move', (await tid(page, 'sc-call-notes').inputValue()) === 'Seller prefers mornings. Dog on site.');
-    check('D: typed questions show Draft', (await statusOf(page, 'reason')).trim() === 'Draft' && (await statusOf(page, 'price')).trim() === 'Draft' && (await statusOf(page, 'occupancy')).trim() === 'Draft');
+    check('D: typed questions show Draft', (await statusOf(page, 'reason')).trim() === 'Draft' && (await statusOf(page, 'price')).trim() === 'Draft' && (await statusOf(page, 'goal')).trim() === 'Draft');
     const taAfter = await page.evaluate(() => [...document.querySelectorAll('[data-testid="transaction-closing-input"],[data-testid="seller-price-position-input"],[data-testid="negotiation-seller-position-input"]')].map((e) => e.value));
-    check('D: the existing autosaved fields below are unchanged by the conversation drafts', JSON.stringify(taBefore) === JSON.stringify(taAfter) && taBefore.length >= 2, { taBefore, taAfter });
+    /* Captain walkthrough 2026-11-30: the Deal tools and Negotiation Seller price boxes are gone (one entry point: the Price
+       question); the autosaved field left below is Transaction assumptions. */
+    check('D: the existing autosaved fields below are unchanged by the conversation drafts', JSON.stringify(taBefore) === JSON.stringify(taAfter) && taBefore.length >= 1, { taBefore, taAfter });
     check('D: no "Save changes" (nothing unsaved in the page autosave)', (await tid(page, 'seller-call-save-changes').count()) === 0);
     check('D: the card says drafts are not saved to GHL', (await tid(page, 'sc-draft-note').textContent()).includes('Nothing here is saved to GHL'));
 
@@ -363,7 +385,7 @@ async function main() {
     check('P2-1: this page stays on Seller Call with the Condition question open', new URL(page.url()).pathname === `/contacts/${A}/seller-call` && (await cardQ(page)) === 'condition');
     await press(page, 'sc-nav-price');
     check('P2-1: drafts are intact after the repair estimate opened', (await tid(page, 'sc-field-price-amount').inputValue()) === '410000' && (await tid(page, 'sc-call-notes').inputValue()) === 'Seller prefers mornings. Dog on site.');
-    await press(page, 'sc-nav-ownership');
+    await press(page, 'sc-nav-opening');
     check('P2-1: no other question offers the repair link', (await tid(page, 'sc-repairs-link').count()) === 0);
 
     // Summary = the call note, read-only (Captain C8 / plan A7; Bones P2 on f919d3f). Replaces the superseded
@@ -375,7 +397,7 @@ async function main() {
     await press(page, 'sc-nav-summary');
     await tid(page, 'sc-field-summary-followup').fill('2026-11-10');
     const sumIds = await page.locator('[data-testid="sc-summary-note"] > ol > li').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')));
-    check('SUM: Summary shows the call note -- every question, Opening through Summary, then General notes, in order',
+    check('SUM: Summary shows the read-back -- every question in the order asked, Opening through Price, then General notes',
       JSON.stringify(sumIds) === JSON.stringify([...ORDER.map((q) => `sc-summary-note-${q}`), 'sc-summary-note-general']), sumIds);
     const ans = (field) => page.locator(`[data-testid="sc-summary-answer"][data-field="${field}"]`).textContent();
     check('SUM: Opening, Summary and its follow-up date and General notes appear with this call\'s drafts',
@@ -384,13 +406,19 @@ async function main() {
     check('SUM: the seller\'s draft price is shown verbatim (no formatting, no recorded figure mixed in)', (await ans('price.amount')).trim().endsWith('410000') && !(await tid(page, 'sc-summary-note').textContent()).includes('$425,000'));
     check('SUM: "Seller doesn\'t know" is printed as the As-is answer', (await tid(page, 'sc-summary-dk-asis').textContent({ timeout: 4000 }).catch(() => '')) === "Seller doesn't know");
     const blankRow = (await ans('condition.overall')).replace(/\s+/g, ' ').trim();
-    check('SUM: a blank answer stays blank (label only), and "Unanswered" appears nowhere in the Summary', blankRow === 'Condition (seller\'s words):' && !(await tid(page, 'sc-summary-note').textContent()).includes('Unanswered'), blankRow);
-    const notesVals = await page.locator('[data-testid="sc-notes-panel"] [data-testid^="sc-note-field-"]').evaluateAll((els) => els.map((e) => [e.getAttribute('data-testid').replace('sc-note-field-', '').replace('-', '.'), e.value]));
-    const sumVals = await page.locator('[data-testid="sc-summary-answer"][data-field]').evaluateAll((els) => els.map((e) => [e.getAttribute('data-field'), e.textContent.replace(/^[^:]*:\s?/, '')]));
+    check('SUM: a blank answer stays blank (label only), and "Unanswered" appears nowhere in the Summary', blankRow === 'Condition in the seller\'s words:' && !(await tid(page, 'sc-summary-note').textContent()).includes('Unanswered'), blankRow);
+    // Plan v3 Part 1: Call notes ids name the answer BUCKET (goal's occupancy/timing keep theirs), the read-back names the
+    // step; both list the same fields in the same order, so they are compared by field id and value. A local-draft chip
+    // ("Local draft only") follows a filled local answer in the read-back and is not part of the value.
+    // Captain 2026-11-25: radio-group answers (Preferred timing, Foreclosure risk) carry sub-testids on their radios/date;
+    // the group is one answer and its stored value is its data-value.
+    const notesVals = await page.locator('[data-testid="sc-notes-panel"] [data-testid^="sc-note-field-"]').evaluateAll((els) => els.filter((e) => !e.parentElement.closest('[role="radiogroup"][data-value]'))
+      .map((e) => [e.getAttribute('data-testid').replace('sc-note-field-', '').split('-').slice(1).join('-'), e.matches('[role="radiogroup"][data-value]') ? e.getAttribute('data-value') : e.value]));
+    const sumVals = await page.locator('[data-testid="sc-summary-answer"][data-field]').evaluateAll((els) => els.map((e) => { const c = e.cloneNode(true); c.querySelectorAll('[data-testid="sc-summary-local"]').forEach((x) => x.remove()); return [e.getAttribute('data-field').split('.')[1], c.textContent.replace(/^[^:]*:\s?/, '')]; }));
     check('SUM: every Summary answer equals the editable Call notes value for the same field (one draft state)',
       sumVals.length === notesVals.length && sumVals.every(([f, v], i) => notesVals[i][0] === f && notesVals[i][1] === v), { sumVals, notesVals });
     check('SUM: the Summary is read-only (no input, select, textarea or button inside it)', (await tid(page, 'sc-summary-note').locator('input,textarea,select,button').count()) === 0);
-    check('SUM: the Summary says NOT SAVED and never claims anything was saved', (await tid(page, 'sc-summary-note').textContent()).includes('NOT SAVED') && !/\bSaved\b/.test(await tid(page, 'sc-summary-note').textContent()));
+    check('SUM: the Summary is labelled a NOT SAVED read-back and never claims anything was saved', (await tid(page, 'sc-summary-note').textContent()).includes('Read back to the seller (NOT SAVED') && !/\bSaved\b/.test(await tid(page, 'sc-summary-note').textContent()));
     await tid(page, 'sc-note-field-condition-overall').fill('Roof leaks over the garage');
     check('SUM: an edit in the Call notes appears in the Summary at once', (await ans('condition.overall')).includes('Roof leaks over the garage'));
     check('SUM: the old recap is gone', (await page.locator('[data-testid="sc-recap"]').count()) === 0);
@@ -426,9 +454,10 @@ async function main() {
     check('I: B\'s opening names Bella and her street', (await tid(page, 'sc-say').textContent()).includes('Hey Bella,') && (await tid(page, 'sc-say').textContent()).includes('77 Second St'));
     const bPrice = await priceRecord();
     check('I: B shows its own recorded price ($333,000), never A\'s ($425,000)', bPrice.includes('$333,000') && !(await panelText()).includes('$425,000'), bPrice);
-    check('I: B\'s price draft field is empty (A\'s draft does not appear)', (await tid(page, 'sc-field-price-amount').inputValue()) === '');
+    // Captain 2026-11-25: an untouched Seller price field shows that deal's recorded Seller price, never another deal's draft.
+    check('I: B\'s price draft field is not A\'s: it shows B\'s own recorded Seller price', (await tid(page, 'sc-field-price-amount').inputValue()) === '333000');
     check('I: B\'s Call notes are empty (A\'s notes do not appear)', (await tid(page, 'sc-call-notes').inputValue()) === '');
-    await press(page, 'sc-nav-timing');
+    await press(page, 'sc-nav-goal');
     check('I: B\'s timing record is B\'s own', (await tid(page, 'sc-on-record').textContent()).includes('Bella closes in 60 days'));
     await press(page, 'sc-nav-price');
     await tid(page, 'sc-field-price-amount').fill('B-333-draft');
@@ -452,7 +481,7 @@ async function main() {
     check('I: C deal one loads under its own deal key', await panelFor(`${C}|${C1}`));
     const c1Price = await priceRecord();
     check('I: C deal one shows its price ($210,000), not deal two\'s ($290,000)', c1Price.includes('$210,000') && !c1Price.includes('$290,000'), c1Price);
-    check('I: C deal one starts with no draft (not B\'s, not A\'s)', (await tid(page, 'sc-field-price-amount').inputValue()) === '' && (await tid(page, 'sc-call-notes').inputValue()) === '');
+    check('I: C deal one starts with no draft (not B\'s, not A\'s): its own recorded Seller price, empty notes', (await tid(page, 'sc-field-price-amount').inputValue()) === '210000' && (await tid(page, 'sc-call-notes').inputValue()) === '');
     await tid(page, 'sc-field-price-amount').fill('C1-draft');
     await navigate(page, `/contacts/${C}`);
     await page.waitForTimeout(800);
@@ -461,7 +490,7 @@ async function main() {
     check('I: C deal two loads under its own deal key', await panelFor(`${C}|${C2}`));
     const c2Price = await priceRecord();
     check('I: C deal two shows its price ($290,000), not deal one\'s', c2Price.includes('$290,000') && !c2Price.includes('$210,000'), c2Price);
-    check('I: C deal two does not show deal one\'s draft', (await tid(page, 'sc-field-price-amount').inputValue()) === '');
+    check('I: C deal two does not show deal one\'s draft (it shows its own recorded Seller price)', (await tid(page, 'sc-field-price-amount').inputValue()) === '290000');
 
     // Delayed old read: A's reads are held, the route moves on to B, B loads, then A's reads are released.
     await navigate(page, `/contacts/${B}/seller-call`);
@@ -498,8 +527,8 @@ async function main() {
     await press(page, 'sc-nav-price');
     const rec = await tid(page, 'sc-on-record').textContent();
     check('E2: Price shows no seller price position when none is recorded', !rec.includes('Seller price position'), rec);
-    check('E2: occupancy read from the contact is On Record with its source', (await statusOf(page, 'occupancy')).trim() === 'On Record');
-    await press(page, 'sc-nav-occupancy');
+    check('E2: occupancy read from the contact is On Record with its source (on "goal", where it is asked)', (await statusOf(page, 'goal')).trim() === 'On Record');
+    await press(page, 'sc-nav-goal');
     check('E2: occupancy shows "Vacant" from GHL contact Occupancy Status', (await tid(page, 'sc-on-record').textContent()).includes('Occupancy: Vacant') && (await tid(page, 'sc-on-record').textContent()).includes('GHL contact Occupancy Status'));
     fx.state.notes.push(...held);
     await context.close();
@@ -555,9 +584,9 @@ async function main() {
     check('SA layout: the deal strip is the compact strip (data-compact, compact padding, 13px figures)',
       L.compact === 'true' && L.padding === '6px 12px' && values.length >= 4 && values.every((p) => p.size === '13px'), { compact: L.compact, padding: L.padding, sizes: values.map((p) => p.size) });
     check('SA layout: at 1440x900 the compact strip uses at most two rows (product ruling 2026-11-06)', L.rows >= 1 && L.rows <= 2, { rows: L.rows, strip: L.stripBox });
-    check('SA layout: all seven deal figures keep their labels, values and provenance notes in the strip',
-      JSON.stringify(L.labels) === JSON.stringify(['ARV', 'Repairs', 'Seller Position', 'Current Offer', 'Target', 'Max', 'Spread'])
-      && ['$650,000', '$40,000', '$397,455', '$416,830', 'Not entered yet', 'None recorded', 'no Current Offer entered for this negotiation'].every((t) => L.text.includes(t))
+    check('SA layout: all seven deal figures keep their labels, values and provenance notes in the strip (Captain 2026-11-25: the header cell is "Seller price", showing the latest recorded Seller price)',
+      JSON.stringify(L.labels) === JSON.stringify(['ARV', 'Repairs', 'Seller price', 'Current Offer', 'Target', 'Max', 'Spread'])
+      && ['$650,000', '$40,000', '$397,455', '$416,830', '$425,000', 'None recorded', 'no Current Offer entered for this negotiation'].every((t) => L.text.includes(t))
       && (L.text.match(/Approved/g) || []).length === 2 && (L.text.match(/Calculated now from these inputs/g) || []).length === 2, { labels: L.labels, text: L.text });
     check('SA layout: nothing in the strip is clipped, truncated or outside it; no page overflow',
       parts.length > 0 && parts.every((p) => p.inside && !p.cut) && L.clip.scrollW <= L.clip.clientW + 1 && L.clip.scrollH <= L.clip.clientH + 1 && !L.clip.pageOverflowX,
@@ -571,7 +600,11 @@ async function main() {
     const strip = await box('seller-call-deal-strip');
     const conv = await box('seller-conversation');
     const tools = await box('seller-call-deal-tools');
-    check('SA layout: the conversation comes first, directly under the strip; Deal tools follow it', conv.y > strip.y && conv.y - (strip.y + strip.height) < 80 && tools.y > conv.y + conv.height - 2, { strip, conv, tools });
+    /* Seller Workspace layout, second pass (Captain 2026-11-30): Deal tools now sit INSIDE the conversation, directly below
+       its work column (Call Notes runs down the right beside them) -- still after the conversation's work, never above it. */
+    const work = await box('sc-main');
+    check('SA layout: the conversation comes first, directly under the strip; Deal tools follow its work column', conv.y > strip.y && conv.y - (strip.y + strip.height) < 80
+      && tools.y > work.y + work.height - 2 && tools.y < conv.y + conv.height, { strip, conv, work, tools });
     check('SA layout: the conversation question is visible without scrolling at 1440x900', conv.y < 450);
     check('SA layout: Deal tools hold the existing decision, negotiation, outcome and underwriting panels',
       (await page.locator('[data-testid="seller-call-deal-tools"] [data-testid="call-outcome-panel"]').count()) === 1
@@ -584,32 +617,38 @@ async function main() {
     check('SA layout: Deal tools reopen with the panels intact', await tid(page, 'call-outcome-panel').isVisible());
 
     // Wording (Captain, exact)
-    await press(page, 'sc-nav-ownership');
-    check('SA wording: Ownership line', (await tid(page, 'sc-say').textContent()) === '“Is the property owned in your name, or is anyone else involved in making the decision to sell?”');
+    await press(page, 'sc-nav-opening');
+    await press(page, 'sc-opening-cold');
+    check('SA wording: the Cold opening asks about ownership (Captain 2026-11-25), with "Speaking with" first on the card',
+      (await tid(page, 'sc-say').textContent()).endsWith('Are you the owner and have you ever considered selling it?”')
+      && (await page.locator('[data-testid="sc-card"] [data-testid^="sc-field-"]').first().getAttribute('data-testid')) === 'sc-field-ownership-owners');
     await press(page, 'sc-nav-price');
     check('SA wording: Price shows the Captain\'s alternate line', (await tid(page, 'sc-alternate').textContent()) === 'Or: “What would you need to walk away with from the sale for this to make sense?”');
     await press(page, 'sc-nav-asis');
-    check('SA wording: As-is main line and its follow-up',
-      (await tid(page, 'sc-say').textContent()) === "“What if you could sell it exactly as it sits, with no repairs or cleanup, leave behind anything you don't want, and close on a timeline that works for you? Would that take some weight off your shoulders?”"
-      && (await tid(page, 'sc-then').textContent()).includes("Is that something you'd consider?"));
+    check('SA wording: As-is asks the approved question, with the earlier line as its alternate',
+      (await tid(page, 'sc-say').textContent()) === '“Would selling the property exactly as it sits be something you’d consider?”'
+      && (await tid(page, 'sc-alternate').textContent()) === "Or: “What if you could sell it exactly as it sits, with no repairs or cleanup, leave behind anything you don't want, and close on a timeline that works for you? Would that take some weight off your shoulders?”");
     await press(page, 'sc-nav-reason');
     check('SA wording: the Reason answer is labelled "Reason for selling"', (await page.locator('label[for="sc-reason-reason"]').textContent()).startsWith('Reason for selling'));
 
     // One control per question (in the card)
-    const EXPECT = { opening: 1, address: 5, ownership: 1, occupancy: 2, reason: 1, timing: 1, price: 2, asis: 1, condition: 1, summary: 2 };
+    const EXPECT = { opening: 2, goal: 6, reason: 1, address: 8, complications: 1, condition: 1, asis: 2, price: 3, summary: 2 };   // 2026-11-25: + Foreclosure risk and Foreclosure sale date on goal   // 2026-11-25: Speaking with on the Opening; Price notes removed
     const counts = {};
-    for (const q of ORDER) { await press(page, `sc-nav-${q}`); counts[q] = await page.locator('[data-testid="sc-card"] [data-testid^="sc-field-"]').count(); }
+    for (const q of ORDER) { await press(page, `sc-nav-${q}`); counts[q] = await page.locator('[data-testid="sc-card"] [data-testid^="sc-field-"]').evaluateAll((els) => els.filter((e) => !e.parentElement.closest('[role="radiogroup"][data-value]')).length); }   // a radio-group answer counts as one control
     check('SA controls: each question shows exactly its approved controls (no duplicate boxes)', JSON.stringify(counts) === JSON.stringify(EXPECT), counts);
 
     // GHL-backed controls are named and NOT SAVED
-    await press(page, 'sc-nav-occupancy');
+    await press(page, 'sc-nav-goal');
     const occGhl = await tid(page, 'sc-ghl-occupancy-occupancy').textContent();
     check('SA GHL: the Occupancy control names its GHL field and says NOT SAVED', occGhl.includes('GHL · Contact · Occupancy Status') && occGhl.includes('NOT SAVED'), occGhl);
     check('SA GHL: the GHL-backed control is drawn differently (dashed border); its notes field is not', (await tid(page, 'sc-field-occupancy-occupancy').evaluate((e) => getComputedStyle(e).borderTopStyle)) === 'dashed'
       && (await tid(page, 'sc-field-occupancy-lease').evaluate((e) => getComputedStyle(e).borderTopStyle)) !== 'dashed');
     await press(page, 'sc-nav-price');
-    check('SA GHL: the seller\'s price names "Seller price position" and says NOT SAVED', (await tid(page, 'sc-ghl-price-amount').textContent()).includes('GHL · Seller price position') && (await tid(page, 'sc-ghl-price-amount').textContent()).includes('NOT SAVED'));
-    await press(page, 'sc-nav-ownership');
+    // Plan v3 Part 1 (C-D2): Confirm & Next saves the seller's price. Captain walkthrough 2026-11-30: the badge follows the
+    // value -- SAVED only when the figure shown is the confirmed Seller price (as here), otherwise NOT SAVED with
+    // "Confirm & Next saves it" (proved in test-seller-price-one).
+    check('SA GHL: the seller\'s price names "Seller price" and, showing the confirmed price, says SAVED (never also NOT SAVED)', (await tid(page, 'sc-ghl-price-amount').textContent()).includes('GHL · Seller price') && (await page.locator('[data-testid="sc-ghl-price-amount"] [data-state="saved"]').count()) === 1 && !(await tid(page, 'sc-ghl-price-amount').textContent()).includes('NOT SAVED'), await tid(page, 'sc-ghl-price-amount').textContent());
+    await press(page, 'sc-nav-complications');
     check('SA GHL: a non-GHL answer has no GHL label', (await page.locator('[data-testid="sc-card"] [data-testid^="sc-ghl-"]').count()) === 0);
 
     // Call notes = the same draft state, in order, blank stays blank, "Seller doesn't know" printed, heading navigates
@@ -628,11 +667,11 @@ async function main() {
     await press(page, 'sc-nav-asis');
     await press(page, 'sc-dont-know');
     check('SA notes: "Seller doesn\'t know" is printed as the answer in the notes', (await tid(page, 'sc-note-dk-asis').textContent({ timeout: 4000 }).catch(() => '')) === "Seller doesn't know");
-    await press(page, 'sc-note-heading-timing');
-    check('SA notes: selecting a note heading opens that question', (await cardQ(page)) === 'timing');
+    await press(page, 'sc-note-heading-goal');
+    check('SA notes: selecting a note heading opens that question', (await cardQ(page)) === 'goal');
     await press(page, 'sc-note-heading-summary');
     check('SA notes: and another', (await cardQ(page)) === 'summary');
-    check('SA notes: the Summary call note shows the notes-entered draft', (await page.locator('[data-testid="sc-summary-answer"][data-field="reason.reason"]').textContent({ timeout: 4000 }).catch(() => '')).includes('Relocating for work'));
+    check('SA notes: the Summary read-back shows the notes-entered draft', (await page.locator('[data-testid="sc-summary-answer"][data-field="reason.reason"]').textContent({ timeout: 4000 }).catch(() => '')).includes('Relocating for work'));
 
     // Safety
     check('SA safety: no "Save changes" appeared (page autosave untouched)', (await tid(page, 'seller-call-save-changes').count()) === 0);
@@ -675,10 +714,10 @@ async function main() {
       await page.waitForTimeout(400);
     }
     const label = `${w}x${h}${panels ? ' + Full Script + Notes' : ''}`;
-    for (const q of ['opening', 'ownership', 'summary']) {
+    for (const q of ['opening', 'address', 'summary']) {
       await press(page, `sc-nav-${q}`);
       await tid(page, 'sc-card').scrollIntoViewIfNeeded();
-      if (process.env.SC_CONV_SHOTS && q === 'ownership') {   // review evidence only; never a check
+      if (process.env.SC_CONV_SHOTS && q === 'address') {   // review evidence only; never a check
         fs.mkdirSync(process.env.SC_CONV_SHOTS, { recursive: true });
         await page.evaluate(() => { const m = document.querySelector('main'); const el = document.querySelector('[data-testid="seller-conversation"]'); m.scrollTop += el.getBoundingClientRect().top - 330; });
         await page.waitForTimeout(200);

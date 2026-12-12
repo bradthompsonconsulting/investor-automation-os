@@ -50,15 +50,19 @@ import {
 } from "./seller-call-readiness-carriers";
 import { formatSellerPositionNote } from "./seller-call-seller-position-note";
 import { parseAcquisitionPriceInput } from "./seller-call-negotiation";
+import { formatPropertyIdentityConfirmationNote } from "./seller-call-readiness-carriers";
 
-export type SaveItemId = "note" | "timing" | "price" | "sellerPosition" | "occupancy" | "address" | "reason";
-export const SAVE_ITEM_ORDER: readonly SaveItemId[] = ["note", "timing", "price", "sellerPosition", "occupancy", "address", "reason"];
+/* Seller Workspace Plan v3 Part 1: "identity" is the existing property identity confirmation note, sent by Confirm & Next at
+   Property verification (never by Save at Summary). It is a result slot of this coordinator, not a new carrier. */
+export type SaveItemId = "note" | "timing" | "price" | "sellerPosition" | "occupancy" | "identity" | "address" | "reason";
+export const SAVE_ITEM_ORDER: readonly SaveItemId[] = ["note", "timing", "price", "sellerPosition", "occupancy", "identity", "address", "reason"];
 export const SAVE_ITEM_LABEL: Record<SaveItemId, string> = {
   note: "Conversation note",
   timing: "Timing → Transaction assumptions",
-  price: "Seller's stated price → Seller price position",
+  price: "Seller price",
   sellerPosition: "Seller Position",
   occupancy: "Occupancy → Contact occupancy",
+  identity: "Property identity confirmation",
   address: "Property address",
   reason: "Reason for selling",
 };
@@ -87,6 +91,8 @@ export type PlanItem = {
   write: SaveWrite | null;
   /** For the note: the exact text that would be written (timestamp as of `previewAt`). */
   preview?: string;
+  /** Confirm & Next only: nothing authorized applies (e.g. a corrected address), so it moves on, showing `text`. */
+  proceed?: true;
 };
 export type SavePlan = { items: PlanItem[]; writes: PlanItem[]; unsaved: boolean };
 
@@ -138,7 +144,7 @@ function item(id: SaveItemId, action: SaveAction, text: string, signature: strin
 }
 
 /** Applies this visit's last result for the item: uncertain blocks it; a confirmed identical write is done. */
-function withResult(p: PlanItem, r: ItemResult | undefined): PlanItem {
+export function withResult(p: PlanItem, r: ItemResult | undefined): PlanItem {
   if (!r) return p;
   if (r.status === "uncertain" || r.status === "checking" || r.status === "saving") {
     return { ...p, action: "blocked", text: r.status === "saving" ? "Saving…" : `Uncertain: ${r.message} Save will not send it again: only finding it on the record (Check again) or the original request's own answer settles it.` };
@@ -261,7 +267,7 @@ export function buildSavePlan(input: SavePlanInput): SavePlan {
 
   /* 6-7. B15-04 property answers stay restricted: listed, never written. */
   if (["street", "unit", "city", "state", "zip"].some((f) => answer(d, "address", f).trim() !== "")) {
-    items.push(item("address", "not_saved", "Not saved: not enabled. The address stays in the conversation note only."));
+    items.push(item("address", "not_saved", "Not saved: not enabled. This stays in the conversation note only. If the property address is wrong, it still needs updating."));
   }
   if (answer(d, "reason", "reason").trim() !== "") {
     items.push(item("reason", "not_saved", "Not saved: not enabled. The reason stays in the conversation note only."));
@@ -277,6 +283,107 @@ export function buildSavePlan(input: SavePlanInput): SavePlan {
   const writes = items.filter((i) => i.action === "write");
   const unsaved = items.some((i) => i.action === "write" || i.action === "blocked" || i.action === "not_saved");
   return { items, writes, unsaved };
+}
+
+/**
+ * B15-04 / INV-101 -- would leaving the page lose work? `unsaved` with one exception: the Reason for selling and a typed
+ * property address are never written on their own ("not enabled ... stays in the conversation note only"), so once the
+ * conversation note is confirmed for the CURRENT draft (action "done": its signature carries every answer, both of these
+ * included) they are on record and leaving loses nothing. Editing either makes the note a write again; a refused,
+ * uncertain or unsaved note, or any other unsaved item, still counts. The plan's items and writes are unchanged. The
+ * property address itself is not updated by the note: the plan's address line says so.
+ */
+export function leaveLosesWork(plan: SavePlan): boolean {
+  const noteConfirmed = plan.items.some((i) => i.id === "note" && i.action === "done");
+  return plan.items.some((i) => i.action === "write" || i.action === "blocked"
+    || (i.action === "not_saved" && !((i.id === "reason" || i.id === "address") && noteConfirmed)));
+}
+
+/* ---------------- Confirm & Next (Seller Workspace Plan v3, Part 1; binding C-D2) ----------------
+
+   Where an authorized save applies to a question, its ONE forward action is "Confirm & Next":
+     1. it sends the EXISTING save for that answer (no new writer) through this same coordinator;
+     2. it advances only on a CONFIRMED result for that exact content;
+     3. refused: it stays on the question, the draft kept exactly as typed, the reason shown;
+     4. uncertain: it stays, and never re-sends -- the coordinator blocks the item until Check again (a read) or the
+        original request's own answer settles it; only then may the operator press Confirm & Next again;
+     5. a question with no authorized save keeps plain Next.
+   The two writers bound here are the ones Seller Call already uses: the property identity confirmation note (Property
+   verification) and the Seller price position note (Price expectations, the plan's own "price" item). */
+
+/** What the address answer and the contact hold, for the identity item. All strings as read; "" when blank. */
+export type IdentityInput = {
+  opportunityId: string;
+  /** The page's displayed contact address (the exact text the existing confirmation records), or null when none. */
+  contactAddress: string | null;
+  contact: { street: string; city: string; state: string; zip: string };
+  /** A current confirmation for THIS deal and address is already on record. */
+  confirmed: boolean;
+  draft: ConversationDraft;
+  results: DealResults;
+};
+
+const norm = (v: string) => v.toLowerCase().replace(/[.,#]/g, " ").replace(/\s+/g, " ").trim();
+const zip5 = (v: string) => v.replace(/[^0-9]/g, "").slice(0, 5);
+const unitOf = (v: string) => norm(v).replace(/^(unit|apt|apartment|ste|suite) /, "");
+
+/**
+ * The property identity item for Confirm & Next at Property verification. The existing confirmation records the
+ * address ON THE CONTACT, so it is sent only when every part the seller gave matches that address (a part left blank
+ * is not compared). A different address is never confirmed: the item says why, and the answer stays a draft.
+ */
+export function buildIdentityItem(i: IdentityInput): PlanItem {
+  const typed = (f: string) => answer(i.draft, "address", f).trim();
+  const display = i.contactAddress && i.contactAddress.trim() !== "" && i.contactAddress !== "—" ? i.contactAddress : null;
+  if (!display) {
+    return { ...withResult(item("identity", "not_saved", "Property NOT confirmed: this contact has no address to confirm. Your answer stays a draft; add the address in GHL to confirm it."), i.results.identity), proceed: true };
+  }
+  const mismatch: string[] = [];
+  if (typed("street") && norm(typed("street")) !== norm(i.contact.street)) mismatch.push("street");
+  if (typed("unit") && !norm(i.contact.street).split(" ").includes(unitOf(typed("unit")))) mismatch.push("unit");
+  if (typed("city") && norm(typed("city")) !== norm(i.contact.city)) mismatch.push("city");
+  if (typed("state") && norm(typed("state")) !== norm(i.contact.state)) mismatch.push("state");
+  if (typed("zip") && zip5(typed("zip")) !== zip5(i.contact.zip)) mismatch.push("ZIP");
+  if (mismatch.length > 0) {
+    /* Captain 2026-11-25: the investor may correct the address; the correction is kept, and the OLD address is never
+       confirmed. With no authorized address writer, Confirm & Next moves on and says the property is NOT confirmed. */
+    return { ...withResult(item("identity", "not_saved",
+      `Property NOT confirmed: the corrected ${mismatch.join(", ")} differs from this contact's address (${display}), and only the contact's address can be confirmed. Your correction is kept as a draft; update the contact in GHL to confirm it.`), i.results.identity), proceed: true };
+  }
+  if (i.confirmed) return withResult(item("identity", "none", `Already confirmed for this deal: ${display}.`), i.results.identity);
+  const opp = i.opportunityId;
+  return withResult(item("identity", "write", `Confirm the property for this deal: ${display}.`, `identity:${display}`,
+    { kind: "note", body: (at) => formatPropertyIdentityConfirmationNote({ opportunityId: opp, at, operator: null, status: "confirmed", address: display }) }), i.results.identity);
+}
+
+export type ConfirmNextDecision =
+  | { kind: "advance"; notice?: string }
+  | { kind: "send"; item: PlanItem }
+  | { kind: "refused"; message: string }
+  | { kind: "uncertain"; message: string };
+
+/** Before sending: what Confirm & Next does with the question's save item (null: no authorized save -> plain Next). */
+export function confirmNextDecision(p: PlanItem | null): ConfirmNextDecision {
+  if (!p) return { kind: "advance" };
+  if (p.action === "write" && p.write && p.signature !== null) return { kind: "send", item: p };
+  if (p.action === "none" || p.action === "done") return { kind: "advance" };
+  if (p.action === "blocked") return { kind: "uncertain", message: p.text };
+  if (p.proceed) return { kind: "advance", notice: p.text };
+  return { kind: "refused", message: p.text };
+}
+
+/** After sending: advance ONLY when this exact content is confirmed; anything else stays, with the result's reason. */
+export function confirmNextOutcome(sent: PlanItem, r: ItemResult | undefined): ConfirmNextDecision {
+  if (r && r.status === "confirmed" && r.signature === sent.signature) return { kind: "advance" };
+  if (!r || r.status === "saving") return { kind: "uncertain", message: "The save did not finish; it may have been saved. Use Check again before trying again." };
+  if (r.status === "refused") return { kind: "refused", message: `Not saved: ${r.message} Your answer is kept; fix it or try again.` };
+  if (r.status === "confirmed") return { kind: "refused", message: "A different value was confirmed; review the answer and try again." };
+  return { kind: "uncertain", message: `Uncertain: ${r.message} It will not be sent again until Check again settles it.` };
+}
+
+/** A one-item plan for the coordinator: exactly this item, nothing else. */
+export function singleItemPlan(p: PlanItem): SavePlan {
+  return { items: [p], writes: p.action === "write" ? [p] : [], unsaved: p.action !== "none" && p.action !== "done" };
 }
 
 /* ---------------- responses ---------------- */
@@ -333,6 +440,16 @@ export interface SaveClient {
 export type SaveHooks = { onConfirmed?: (item: { id: SaveItemId; signature: string }, sent: SentRecord) => void };
 
 /**
+ * B15-30 / INV-140 (Bones REVISE on f83e5c1): an operation whose request may have reached GHL without a confirmed
+ * answer, as kept across leaving the page (lib/conversation-unresolved-store.ts). Optional: without a store the
+ * coordinator behaves exactly as before (recovery within the open page only).
+ */
+export type UnresolvedOp = { id: SaveItemId; signature: string; sent: SentRecord; requestId: string };
+export type UnresolvedStore = { load(dealKey: string): UnresolvedOp[]; save(dealKey: string, ops: UnresolvedOp[]): void };
+export const RESTORED_UNRESOLVED_MESSAGE =
+  "An earlier save of this from a previous visit was never confirmed, so it may still reach GHL. Nothing will be sent again for it until Check again finds it on the record.";
+
+/**
  * ONE save in flight for the whole page. Results are kept per deal key for this visit. A late answer only
  * updates the deal it was started for. Defense in depth: even a stale plan cannot re-send an uncertain item
  * or a confirmed identical one.
@@ -352,13 +469,46 @@ export class SellerConversationSaveCoordinator {
   /** A late answer that arrived before the item was marked uncertain (same tick), applied right after. */
   private early = new Map<string, SendOutcome>();
   private inflight: string | null = null;
-  constructor(private readonly onChange: () => void = () => {}) {}
+  /** B15-30 / INV-140: requests sent and not yet answered (kept so leaving mid-request is recoverable too). */
+  private pending = new Map<string, UnresolvedOp>();
+  private hydrated = new Set<string>();
+  constructor(private readonly onChange: () => void = () => {}, private readonly store: UnresolvedStore | null = null) {}
 
-  results(dealKey: string): DealResults { return this.deals.get(dealKey) ?? {}; }
+  results(dealKey: string): DealResults { this.hydrate(dealKey); return this.deals.get(dealKey) ?? {}; }
+
+  /** B15-30 / INV-140: an earlier visit's unresolved operations come back as UNCERTAIN (never as anything settled). */
+  private hydrate(dealKey: string): void {
+    if (!this.store || this.hydrated.has(dealKey)) return;
+    this.hydrated.add(dealKey);
+    let ops: UnresolvedOp[] = [];
+    try { ops = this.store.load(dealKey); } catch { ops = []; }
+    if (ops.length === 0) return;
+    const cur = { ...(this.deals.get(dealKey) ?? {}) } as Record<string, ItemResult>;
+    for (const o of ops) if (!cur[o.id]) cur[o.id] = { status: "uncertain", signature: o.signature, sent: o.sent, requestId: o.requestId, message: RESTORED_UNRESOLVED_MESSAGE };
+    this.deals.set(dealKey, cur as DealResults);
+  }
+  /** Keeps exactly this deal's unresolved operations: uncertain or being checked, and sent but unanswered. */
+  private persist(dealKey: string): void {
+    if (!this.store) return;
+    const ops: UnresolvedOp[] = [];
+    for (const [id, r] of Object.entries(this.deals.get(dealKey) ?? {}) as [SaveItemId, ItemResult][]) {
+      if (r && (r.status === "uncertain" || r.status === "checking")) ops.push({ id, signature: r.signature, sent: r.sent, requestId: r.requestId });
+    }
+    for (const [k, o] of this.pending) if (k.startsWith(`${dealKey}\u0000`) && !ops.some((x) => x.id === o.id)) ops.push(o);
+    try { this.store.save(dealKey, ops); } catch { /* recovery limited to this page */ }
+  }
+  /** B15-30 / INV-140: the call id of this deal's restored unresolved call note, so a reopened call keeps its identity. */
+  restoredCallId(dealKey: string): string | null {
+    const r = this.results(dealKey).note;
+    if (!r || !("sent" in r) || r.sent.kind !== "note") return null;
+    const m = /^Call: ([A-Za-z0-9_-]{1,64})$/m.exec(r.sent.body);
+    return m ? m[1] : null;
+  }
   busy(): boolean { return this.inflight !== null; }
 
   private set(dealKey: string, id: SaveItemId, r: ItemResult) {
     this.deals.set(dealKey, { ...this.results(dealKey), [id]: r });
+    this.persist(dealKey);
     this.onChange();
   }
   /** B15-29 D2 r6, Bones I1: put an item back exactly as it was before a Save whose session then ended or was replaced. */
@@ -367,6 +517,8 @@ export class SellerConversationSaveCoordinator {
     if (prev === undefined) delete next[id]; else next[id] = prev;
     this.deals.set(dealKey, next as DealResults);
     this.itemHooks.delete(slot(dealKey, id));
+    this.pending.delete(slot(dealKey, id));
+    this.persist(dealKey);
     this.onChange();
   }
 
@@ -401,17 +553,21 @@ export class SellerConversationSaveCoordinator {
           if (p.write.kind === "note") {
             const body = p.write.body(at);
             sent = { kind: "note", contactId, body, at };
+            this.pending.set(slot(dealKey, id), { id, signature, sent, requestId }); this.persist(dealKey);
             outcome = await client.send("note.create", contactId, { body }, requestId, onLate);
           } else {
             sent = { kind: "occupancy", contactId, value: p.write.value, at };
+            this.pending.set(slot(dealKey, id), { id, signature, sent, requestId }); this.persist(dealKey);
             outcome = await client.send("contact.occupancy", contactId, { value: p.write.value }, requestId, onLate);
           }
         } catch (e) {
+          this.pending.delete(slot(dealKey, id));
           if (!live()) { this.restore(dealKey, id, prev); break; }
           // The body could not be built, or the client broke its contract: nothing is known to have been sent.
           this.set(dealKey, p.id, { status: "refused", signature, message: `Not sent: ${(e as Error)?.message ?? "the save could not start"}` });
           continue;
         }
+        this.pending.delete(slot(dealKey, id));
         if (!live()) { this.restore(dealKey, id, prev); break; }
         if (outcome.kind === "confirmed") {
           this.set(dealKey, p.id, { status: "confirmed", signature, sent, message: "Saved (confirmed)." });

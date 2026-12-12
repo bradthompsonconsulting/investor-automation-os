@@ -57,6 +57,12 @@ export const FOLLOW_UP_CALLBACK_HINT = "Follow Up doesn't set a callback. Use Se
 export const CONVERSATION_OUTCOME_HEADING = "Record conversation outcome";
 export const CONVERSATION_OUTCOME_SUBHEADING = "These do not start cold-outreach workflows.";
 export const DIAL_RESULT_POINTER = "No conversation? Log the call on the contact page.";
+/* Seller Workspace Part 4 (plan v3 Finish Call, Captain GO 2026-11-30): the contact call log and the conversation
+   outcome together on Seller Call. Logging a call records the call only; a seller response is recorded separately. */
+export const FINISH_CALL_HEADING = "Finish Call";
+export const FINISH_CALL_PURPOSE =
+  "Log every call here. No answer or voicemail: log the call only -- that records no seller response and no agreement. Spoke with the seller: also record the outcome below.";
+export const FINISH_CALL_LOG_POINTER = "No conversation (no answer or voicemail)? Log the call above. It records the call only.";
 // Pass 1 F30: the old trailing clause ("unlike Follow Up on the contact page")
 // went stale when PR #117 made the contact-page call log recording-only.
 export const SELLER_CALL_FOLLOW_UP_CONSEQUENCE =

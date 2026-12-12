@@ -70,6 +70,9 @@ const cfgShim = {
   get REPAIR_APPROVAL_CONFIG() { return currentCfg; },
   REPAIR_APPROVAL_FIELD_NOT_PROVISIONED: realCfg.REPAIR_APPROVAL_FIELD_NOT_PROVISIONED,
   REPAIR_APPROVAL_DISABLED: realCfg.REPAIR_APPROVAL_DISABLED,
+  // Bones R3 ACCEPT: the ownership window, the REAL function on whichever config this test has selected.
+  REPAIR_OWNER_WINDOW_FLOOR_MS: realCfg.REPAIR_OWNER_WINDOW_FLOOR_MS,
+  repairOwnerWindowMs: (config) => realCfg.repairOwnerWindowMs(config === undefined ? cfgShim.REPAIR_APPROVAL_CONFIG : config),
   repairApprovalActiveFor: (env, config) => realCfg.repairApprovalActiveFor(env, config === undefined ? currentCfg : config),
 };
 const useV = (over = {}, verifyPassDelayMs = 30) => { currentCfg = { ...base, verifyPassDelayMs, saveDeadline: { ...REAL_D, ...over, floorsMs: { ...REAL_D.floorsMs, ...(over.floorsMs || {}) } } }; };
@@ -364,29 +367,29 @@ async function main() {
       const putTimer = timersSince(tm).filter((x) => /blob-authority/.test(x.top)).map((x) => x.ms).pop();
       check('DL16b 5.1 s left at the PUT -> sent with its FULL 5 000 ms timer (not clamped); a 503 after sending -> ambiguous, never relabelled not_sent', o2.kind === 'ambiguous' && cls(m2, 'signed', 'PUT').length === 1 && putTimer === 5_000, [o2, putTimer]); }
     useV();
-    { fake.reset(); const fx = fixture(); fake.rule({ cls: 'signed', method: 'GET', nth: 3, v: 30_000 }); const m = mark(); const { r, b } = await run(fx, 60_000);
-      check('DL9 slow fields D1 (30 s; simulated overrun of its clamp) -> PUT gate (22 s) fails -> blocked fields_not_sent; 0 PUTs; the note was sent; no release (ADMITTED)', r.statusCode === 409 && b.code === 'fields_not_sent' && cls(m, 'ghl', 'PUT').length === 0 && cls(m, 'ghl', 'POST').length === 1 && authorityState(fx) === 'ADMITTED', [b, authorityState(fx)]); }
+    { fake.reset(); const fx = fixture(); fake.rule({ cls: 'signed', method: 'GET', nth: 4, v: 30_000 }); const m = mark(); const { r, b } = await run(fx, 60_000);
+      check('DL9 slow fields D1 (30 s; simulated overrun of its clamp; R3: the 4th signed GET, after the note-record read) -> PUT gate (22 s) fails -> blocked fields_not_sent; 0 PUTs; the note was sent; no release; the amount was provably never sent, so the owner labels it HELD_RECOVERY fields_not_sent: Needs review (it can never verify)', r.statusCode === 409 && b.code === 'fields_not_sent' && cls(m, 'ghl', 'PUT').length === 0 && cls(m, 'ghl', 'POST').length === 1 && authorityState(fx) === 'HELD_RECOVERY' && b.text === 'Repair save needs review. Do not retry this approval.', [b, authorityState(fx)]); }
     useV({}, 1_500); // the production pass delay, so a sleep would show in the elapsed real time
-    { fake.reset(); const fx = fixture(); fake.rule({ cls: 'signed', method: 'GET', nth: 3, v: 27_000 }, { cls: 'ghl', kind: 'noteGet', hide: true, v: 8_000 }); const m = mark(); const t = realNow(); const { r, b } = await run(fx, 60_000); const el = realNow() - t;
-      check('DL10 pass 1 pending (8 s, inside the module window), leaving ~15 s < 1.5 s pass delay + 14 s -> blocked deadline_verify; no second pass (4 GHL GETs: Opportunity + contact, one pass); no sleep; ADMITTED', r.statusCode === 409 && b.code === 'deadline_verify' && cls(m, 'ghl', 'GET').length === 4 && el < 1000 && authorityState(fx) === 'ADMITTED', [b, cls(m, 'ghl', 'GET').length, el]); }
+    { fake.reset(); const fx = fixture(); fake.rule({ cls: 'signed', method: 'GET', nth: 4, v: 27_000 }, { cls: 'ghl', kind: 'noteGet', hide: true, v: 8_000 }); const m = mark(); const t = realNow(); const { r, b } = await run(fx, 60_000); const el = realNow() - t;
+      check('DL10 pass 1 pending (8 s, inside the module window), leaving ~15 s < 1.5 s pass delay + 14 s -> blocked deadline_verify; no second pass (4 GHL GETs: Opportunity + contact, one pass); no sleep; handed off: VERIFY_PENDING, Verification pending', r.statusCode === 409 && b.code === 'deadline_verify' && cls(m, 'ghl', 'GET').length === 4 && el < 1000 && authorityState(fx) === 'VERIFY_PENDING' && b.text === 'Verification pending', [b, cls(m, 'ghl', 'GET').length, el]); }
     useV();
     { // DL11: CLOSE, row by row (r3 §5)
-      fake.reset(); const fx = fixture(); fake.rule({ cls: 'ghl', kind: 'noteGet', v: 37_500 }, { cls: 'signed', method: 'GET', nth: 5, v: 1_000 }); const m = mark(); const a = await run(fx, 60_000);
-      check('DL11a verified, then 11.5 s < 12 s left (a2 simulated overrun) -> blocked deadline_before_close; 0 CLOSE requests; never verified', a.r.statusCode === 409 && a.b.code === 'deadline_before_close' && !fake.log.slice(m.l).some((x) => /COMPLETED/.test(x.body)) && authorityState(fx) === 'ADMITTED', a.b);
-      fake.reset(); const fx2 = fixture(); fake.rule({ cls: 'signed', method: 'GET', nth: 6, v: 3_000 }); const m2 = mark(); const c = await run(fx2, 60_000);
+      fake.reset(); const fx = fixture(); fake.rule({ cls: 'ghl', kind: 'noteGet', v: 37_500 }, { cls: 'signed', method: 'GET', nth: 6, v: 1_000 }); const m = mark(); const a = await run(fx, 60_000);
+      check('DL11a verified, then 11.5 s < 12 s left (a2 simulated overrun) -> blocked deadline_before_close; 0 CLOSE requests; never verified; the owner hands off (VERIFY_PENDING, its CAS still fits)', a.r.statusCode === 409 && a.b.code === 'deadline_before_close' && !fake.log.slice(m.l).some((x) => /COMPLETED/.test(x.body)) && authorityState(fx) === 'VERIFY_PENDING' && a.b.text === 'Verification pending', a.b);
+      fake.reset(); const fx2 = fixture(); fake.rule({ cls: 'signed', method: 'GET', nth: 7, v: 3_000 }); const m2 = mark(); const c = await run(fx2, 60_000);
       check('DL11c control: the same 3 s CLOSE read with time to spare -> 200 verified only after the CLOSE CAS committed (COMPLETED stored)', c.r.statusCode === 200 && c.b.outcome === 'verified' && authorityState(fx2) === 'COMPLETED' && fake.log.slice(m2.l).some((x) => /COMPLETED/.test(x.body)), c.b);
       // CLOSE starts with 13 s left; its read (the 6th signed GET) takes 3 001 ms, so the CAS (a write: 2 x 5 000 ms cap) no longer fits.
       // Was zero-margin (B15-26 DL11b reliability, as DL4d): a 3 000 ms read left exactly 10 000 - e against `left >= 10 000`, so the
       // CAS was withheld only if >= 1 ms of real time elapsed. Now 1 ms past the boundary with real time frozen: 9 999 < 10 000, every run.
-      fake.reset(); const fx3 = fixture(); fake.rule({ cls: 'ghl', kind: 'noteGet', v: 37_000 }, { cls: 'signed', method: 'GET', nth: 6, v: 3_001 }); const m3 = mark(); realFrozen = realNow(); let d; try { d = await run(fx3, 60_000); } finally { realFrozen = null; }
-      check('DL11b CLOSE read sent, then 9 999 ms < 10 000 left (3 001 ms read, real time frozen) -> the CAS is not sent -> blocked close_not_sent; never verified', d.r.statusCode === 409 && d.b.code === 'close_not_sent' && !fake.log.slice(m3.l).some((x) => /COMPLETED/.test(x.body)) && authorityState(fx3) === 'ADMITTED', d.b);
+      fake.reset(); const fx3 = fixture(); fake.rule({ cls: 'ghl', kind: 'noteGet', v: 37_000 }, { cls: 'signed', method: 'GET', nth: 7, v: 3_001 }); const m3 = mark(); realFrozen = realNow(); let d; try { d = await run(fx3, 60_000); } finally { realFrozen = null; }
+      check('DL11b CLOSE read sent, then 9 999 ms < 10 000 left (3 001 ms read, real time frozen) -> the CAS is not sent -> blocked close_not_sent; never verified', d.r.statusCode === 409 && d.b.code === 'close_not_sent' && !fake.log.slice(m3.l).some((x) => /COMPLETED/.test(x.body)) && authorityState(fx3) === 'NOTED', d.b);
       useR();
       const closeCase = async (label, rule, want, state) => { fake.reset(); const f = fixture(); fake.rule(rule); const x = await within(4000, run(f, 600));
         check(`DL11${label}`, (want === 'verified' ? x.r.statusCode === 200 && x.b.outcome === 'verified' : x.b.code === want) && authorityState(f) === state, [x.b, authorityState(f)]); };
-      await closeCase('d CLOSE strong read, hung body -> aborted at its clamp -> blocked close_unreadable; ADMITTED', { cls: 'signed', method: 'GET', nth: 6, hang: 'body' }, 'close_unreadable', 'ADMITTED');
-      await closeCase('e CLOSE CAS sign request hung -> aborted -> not sent -> blocked close_not_sent; ADMITTED', { cls: 'api', method: 'PUT', nth: 2, hang: 'headers' }, 'close_not_sent', 'ADMITTED');
-      await closeCase('f CLOSE CAS blob sent, no headers -> aborted -> blocked close_ambiguous; never verified (this fake did not store it)', { cls: 'signed', method: 'PUT', body: /COMPLETED/, hang: 'headers' }, 'close_ambiguous', 'ADMITTED');
-      await closeCase('g CLOSE CAS 2xx without an ETag (stored by the fake) -> blocked close_ambiguous; never verified', { cls: 'signed', method: 'PUT', body: /COMPLETED/, etag: false }, 'close_ambiguous', 'COMPLETED');
+      await closeCase('d CLOSE strong read, hung body -> aborted at its clamp -> blocked close_unreadable; NOTED (R3: the 7th signed GET)', { cls: 'signed', method: 'GET', nth: 7, hang: 'body' }, 'close_unreadable', 'NOTED');
+      await closeCase('e CLOSE CAS sign request hung -> aborted -> not sent -> blocked close_not_sent; NOTED (R3: the 3rd CAS, after the note-record CAS)', { cls: 'api', method: 'PUT', nth: 3, hang: 'headers' }, 'close_not_sent', 'NOTED');
+      await closeCase('f CLOSE CAS blob sent, no headers -> aborted -> ambiguous -> re-read: still possible -> ONE fence (NOTED stays NOTED) -> blocked close_fenced; never verified (this fake did not store it)', { cls: 'signed', method: 'PUT', body: /COMPLETED/, hang: 'headers' }, 'close_fenced', 'NOTED');
+      await closeCase('g CLOSE CAS 2xx without an ETag (stored by the fake) -> ambiguous -> re-read finds the exact attempted record (landed) -> 200 verified (Bones R3: uncertain writes are resolved by re-reading the authority record)', { cls: 'signed', method: 'PUT', body: /COMPLETED/, etag: false }, 'verified', 'COMPLETED');
       await closeCase('h CLOSE CAS 2xx + ETag, then a hung body -> committed from the recorded headers -> 200 verified', { cls: 'signed', method: 'PUT', body: /COMPLETED/, hang: 'body' }, 'verified', 'COMPLETED');
     }
     useV();
@@ -395,8 +398,8 @@ async function main() {
       fake.reset(); const fx = fixture(); fake.rule(...sampled()); const a = await run(fx, 59_998); const used = a.t1 - a.t0;
       check('DL12a sampled latencies -> 200 verified (sample replay, not a guarantee)', a.r.statusCode === 200 && a.b.outcome === 'verified' && used < 5_000, [a.b.outcome, used]);
       const outs = [];
-      for (const [method, k] of [['GET', 1], ['PUT', 1], ['GET', 2], ['GET', 3], ['GET', 4], ['GET', 5], ['GET', 6], ['PUT', 2]]) { fake.reset(); const f = fixture(); fake.rule({ cls: 'signed', method, nth: k, v: 2_988 }, ...sampled()); outs.push((await run(f, 59_998)).b.outcome); }
-      check('DL12b the 2 988 ms outlier on each of the 8 blob requests in turn -> verified every time', outs.every((o) => o === 'verified'), outs); }
+      for (const [method, k] of [['GET', 1], ['PUT', 1], ['GET', 2], ['GET', 3], ['PUT', 2], ['GET', 4], ['GET', 5], ['GET', 6], ['GET', 7], ['PUT', 3]]) { fake.reset(); const f = fixture(); fake.rule({ cls: 'signed', method, nth: k, v: 2_988 }, ...sampled()); outs.push((await run(f, 59_998)).b.outcome); }
+      check('DL12b the 2 988 ms outlier on each of the 10 blob requests in turn (R3: + the note-record read and CAS) -> verified every time', outs.every((o) => o === 'verified'), outs); }
     useR();
     { // DL13: seeded random REAL latencies around the scaled caps (incl. hangs); invariants on every run
       let seed = 0x5eed1234; const rnd = () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
@@ -427,7 +430,7 @@ async function main() {
       check('DL13b G3 (expected, not guaranteed): every response within 40 ms of the deadline', maxOver <= 40, { maxOverMs: maxOver });
       console.log(`INFO  DL13 outcomes ${JSON.stringify(outcomes)}; latest response relative to the deadline ${maxOver} ms`); }
     { // DL14: nothing left running after the handler resolves -- real hangs at several points
-      const cases = [{ cls: 'ghl', kind: 'oppGet', hang: 'body' }, { cls: 'signed', method: 'GET', nth: 4, hang: 'body' }, { cls: 'ghl', kind: 'noteGet', hang: 'headers' }, { cls: 'edge', status: 503 }, { cls: 'ghl', kind: 'notePost', hang: 'headers' }];
+      const cases = [{ cls: 'ghl', kind: 'oppGet', hang: 'body' }, { cls: 'signed', method: 'GET', nth: 5, hang: 'body' }, { cls: 'ghl', kind: 'noteGet', hang: 'headers' }, { cls: 'edge', status: 503 }, { cls: 'ghl', kind: 'notePost', hang: 'headers' }];
       const res = [];
       for (const c of cases) { fake.reset(); const f = fixture(); fake.rule(c); const m = mark(); await within(4000, run(f, 600)); const after = starts.length; await flush(300); res.push([starts.length - after, liveOurs(m.t).length]); }
       check('DL14 after the handler resolves (5 hang/failure points): 0 further fetch calls and 0 live timers from our code', res.every(([a, b]) => a === 0 && b === 0), res); }

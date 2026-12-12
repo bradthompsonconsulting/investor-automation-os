@@ -21,7 +21,7 @@ if (MUTATE) {
 const done = (code) => { removeMutants(); process.exit(code); };
 
 /** Taken from the finished file: 30 check() call sites. */
-const FLOOR = 30;
+const FLOOR = 42;
 let checks = 0;
 let failures = 0;
 function check(name, ok, detail) {
@@ -88,13 +88,13 @@ try {
   // ── resolution ──
   const kept = M.keepMine(d2, 'arv', ghl({ arv: '320000' }), T);
   check('Keep My Draft keeps the draft value, unsaved, re-based on GHL now', kept.fields.arv.value === '306000' && kept.fields.arv.base.value === '320000' && M.assess(kept, ghl({ arv: '320000' })).arv.state === 'draft', kept.fields.arv);
-  const both = M.recordEdit(d2, D, 'testPrice', '250000', ghl({}), T);
+  const both = M.recordEdit(d2, D, 'manualAmount', '250000', ghl({}), T);
   const used = M.useGhl(both, 'arv', ghl({ arv: '320000' }));
-  check('Use GHL discards only that field\'s draft; on the last field it leaves no draft', used && !used.fields.arv && used.fields.testPrice.value === '250000' && M.useGhl(d2, 'arv', ghl({ arv: '320000' })) === null, used);
+  check('Use GHL discards only that field\'s draft; on the last field it leaves no draft', used && !used.fields.arv && used.fields.manualAmount.value === '250000' && M.useGhl(d2, 'arv', ghl({ arv: '320000' })) === null, used);
   check('Keep My Draft and Use GHL are refused while GHL is unreadable', M.useGhl(d2, 'arv', { kind: 'unavailable' }) === d2 && M.useGhl(d2, 'arv', null) === d2 && M.keepMine(d2, 'arv', null, T) === d2);
   const back = M.withoutField(both, 'arv');
   check('a field back at its seed or default leaves the draft (only that field); the last one leaves no draft',
-    back && !back.fields.arv && back.fields.testPrice.value === '250000' && M.withoutField(d2, 'arv') === null && M.withoutField(null, 'arv') === null, back);
+    back && !back.fields.arv && back.fields.manualAmount.value === '250000' && M.withoutField(d2, 'arv') === null && M.withoutField(null, 'arv') === null, back);
 
   // ── itemized repairs ──
   const items = M.serializeRepairItems({ roof: { condition: 'good', amount: '', quantity: '', dirty: false } }, { description: 'Gutters', amount: '1,800' });
@@ -113,7 +113,47 @@ try {
   const mem = () => { const m = new Map(); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, x) => m.set(k, String(x)), removeItem: (k) => m.delete(k) }; };
   const s = M.openStore(() => mem());
   s.save(both);
-  check('the store keeps one record per identity', s.available && s.load(D).draft?.fields.testPrice.value === '250000' && s.load({ ...D, operator: 'op-b' }).draft === null && s.load(S).draft === null);
+  check('the store keeps one record per identity', s.available && s.load(D).draft?.fields.manualAmount.value === '250000' && s.load({ ...D, operator: 'op-b' }).draft === null && s.load(S).draft === null);
+
+  // ── Seller Workspace Part 3 (Jess GO 2026-11-30): the Considering Offer (testPrice) is private ──
+  check('SW3 testPrice is private: still a parseable field, never a kept one', M.PRIVATE_FIELDS.join() === 'testPrice' && M.FIELDS.includes('testPrice') && !M.KEPT_FIELDS.includes('testPrice') && M.KEPT_FIELDS.length === 6);
+  check('SW3 recording an edit of the private field is refused', (() => { try { M.recordEdit(d2, D, 'testPrice', '150000', ghl({}), T); return false; } catch (e) { return /private/.test(e.message); } })());
+  const older = { ...both, fields: { ...both.fields, testPrice: { value: '150000', base: { kind: 'none' } } } };
+  const olderParsed = M.parseStored(JSON.stringify(older), D);
+  check('SW3 an older draft holding a Considering Offer still opens: the figure is dropped, every other field kept',
+    olderParsed.ok && olderParsed.scrubbed === true && !('testPrice' in olderParsed.draft.fields) && olderParsed.draft.fields.arv.value === '306000' && olderParsed.draft.fields.manualAmount.value === '250000', olderParsed);
+  const onlyPrivate = { ...both, fields: { testPrice: { value: '150000', base: { kind: 'none' } } } };
+  check('SW3 an older draft holding only a Considering Offer opens as no draft', (() => { const r = M.parseStored(JSON.stringify(onlyPrivate), D); return r.ok && r.draft === null; })());
+  const scrubMem = mem(); const scrubStore = M.openStore(() => scrubMem);
+  scrubMem.setItem(M.draftKey(D), JSON.stringify(older));
+  const scrubLoad = scrubStore.load(D);
+  check('SW3 loading an older draft erases the Considering Offer from storage and keeps the other fields there',
+    scrubLoad.ok && scrubLoad.privateFigure === 'erased' && !('testPrice' in scrubLoad.draft.fields) && !/150000/.test(scrubMem.getItem(M.draftKey(D))) && JSON.parse(scrubMem.getItem(M.draftKey(D))).fields.manualAmount.value === '250000', scrubLoad);
+  const onlyMem = mem(); onlyMem.setItem(M.draftKey(D), JSON.stringify(onlyPrivate));
+  const onlyLoad = M.openStore(() => onlyMem).load(D);
+  check('SW3 loading an older draft that held only a Considering Offer removes it from storage', onlyLoad.ok && onlyLoad.privateFigure === 'erased' && onlyLoad.draft === null && onlyMem.getItem(M.draftKey(D)) === null, onlyLoad);
+  check('SW3 a draft with no private field reports no private cleanup', !('privateFigure' in scrubStore.load(D)));
+
+  // Bones REVISE on 4595e11: a cleanup that storage refuses (throws) or silently ignores is reported as retained, never erased.
+  /* Storage whose draft writes (setItem) or removals fail AFTER the availability probe: mode 'throw' or 'ignore'. */
+  const failingAfterProbe = (mode, op) => { const m = new Map(); return { m,
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, x) => { if (op === 'set' && !k.endsWith('probe') && m.has(k)) { if (mode === 'throw') throw new Error('QuotaExceededError'); return; } m.set(k, String(x)); },
+    removeItem: (k) => { if (op === 'remove' && !k.endsWith('probe')) { if (mode === 'throw') throw new Error('blocked'); return; } m.delete(k); } }; };
+  for (const mode of ['throw', 'ignore']) {
+    const st = failingAfterProbe(mode, 'set'); st.m.set(M.draftKey(D), JSON.stringify(older));
+    const r = M.openStore(() => st).load(D);
+    check(`SW3 rewrite ${mode === 'throw' ? 'throws' : 'is silently ignored'}: reported retained (not erased), the private value is not returned, the other fields are`,
+      r.ok && r.privateFigure === 'retained' && !('testPrice' in r.draft.fields) && !/150000/.test(JSON.stringify(r)) && r.draft.fields.arv.value === '306000' && r.draft.fields.manualAmount.value === '250000'
+      && /150000/.test(st.m.get(M.draftKey(D))), r);
+    const so = failingAfterProbe(mode, 'remove'); so.m.set(M.draftKey(D), JSON.stringify(onlyPrivate));
+    const ro = M.openStore(() => so).load(D);
+    check(`SW3 removal of a private-only draft ${mode === 'throw' ? 'throws' : 'is silently ignored'}: reported retained, no draft and no value returned`,
+      ro.ok && ro.privateFigure === 'retained' && ro.draft === null && !/150000/.test(JSON.stringify(ro)) && /150000/.test(so.m.get(M.draftKey(D))), ro);
+  }
+  const guardMem = mem(); const guardStore = M.openStore(() => guardMem);
+  check('SW3 a save is never written with the private field, whatever the caller passes', guardStore.save(older) === true && !/150000/.test(guardMem.getItem(M.draftKey(D))) && JSON.parse(guardMem.getItem(M.draftKey(D))).fields.arv.value === '306000');
+
   const flaky = (opts) => { const m = new Map(); let n = 0; return {
     getItem: (k) => (m.has(k) ? m.get(k) : null),
     setItem: (k, x) => { n += 1; if (opts.failAfter && n > opts.failAfter) throw new Error('QuotaExceededError'); if (!opts.drop || n <= 1) m.set(k, String(x)); },

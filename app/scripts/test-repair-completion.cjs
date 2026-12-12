@@ -27,7 +27,7 @@ const path = require('node:path');
 const APP = path.resolve(__dirname, '..');
 const TMP = path.join(APP, '.tmp-repair-completion-test');
 /** Literal count of check() executions below (loops expanded by hand); never back-filled from a run. */
-const FLOOR = 140; // +6 B29 omitted customFields (B29a, B29b, B29c x2, B29d, B29e); 116 at 566001c; -10 N1-N4 (list contract retired); +28 r5.1 (G1 x2, A8b, A11 +9, A11m x4, A11 reader, B21b, P1/P1b/P2/P3 x2, G2 x2, G1b, G3 x2)
+const FLOOR = 141; // +1 R3-M1 (Bones R3 ACCEPT); // +6 B29 omitted customFields (B29a, B29b, B29c x2, B29d, B29e); 116 at 566001c; -10 N1-N4 (list contract retired); +28 r5.1 (G1 x2, A8b, A11 +9, A11m x4, A11 reader, B21b, P1/P1b/P2/P3 x2, G2 x2, G1b, G3 x2)
 let checks = 0;
 let failures = 0;
 function check(name, ok, detail) {
@@ -47,9 +47,23 @@ try {
   process.exit(10);
 }
 const MOD_PATH = path.join(TMP, 'blob-authority.js');
+/* NEGATIVE CONTROL (COMPLETION_MUTATION=fields_before_note_recorded; the COMPILED copy in TMP only; must exit 1):
+   the module's own guard that refuses the amount/approval-id PUT until the note id is durably recorded (R3). */
+if (process.env.COMPLETION_MUTATION) {
+  const GUARD = 'if (kind === "fields" && st.aState !== "NOTED")';
+  if (process.env.COMPLETION_MUTATION !== 'fields_before_note_recorded') { console.error('FAIL  unknown mutation'); process.exit(2); }
+  const js = fs.readFileSync(MOD_PATH, 'utf8');
+  if (js.split(GUARD).length !== 2) { console.error('FAIL  STALE ANCHOR in the compiled module (exit 2 is not a negative-control result)'); process.exit(2); }
+  fs.writeFileSync(MOD_PATH, js.replace(GUARD, 'if (false)'));
+  console.log('NEGATIVE CONTROL: fields_before_note_recorded; this run must fail.');
+}
 const EV_PATH = path.join(TMP, 'repair-evidence.js');
 const loadModule = () => { delete require.cache[require.resolve(MOD_PATH)]; delete require.cache[require.resolve(EV_PATH)]; return require(MOD_PATH); };
 const EV = require(EV_PATH);
+/* Bones R3 ACCEPT: the fields are dispatched only after the note id is durably recorded (recordNote: ADMITTED -> NOTED).
+   Every flow below that sends the fields records the note first, exactly as repair-approval-save does; recordNote
+   refuses in every state in which the fields would be refused, so the refusal cases are unchanged. */
+let fieldsAfterRecord = null; // bound to the loaded module below
 
 // -------------------------------------------------------- fake Blob service ---
 function startBlobs() {
@@ -250,12 +264,16 @@ async function main() {
   globalThis.fetch = (url, init) => { const u = new URL(String(url)); if (u.hostname !== '127.0.0.1') { blocked.push(u.origin); return Promise.reject(new Error('network guard: blocked ' + u.origin)); } return realFetch(url, init); };
   const guardFetch = globalThis.fetch; // fixed reference: later per-test stubs of globalThis.fetch never reach the Blob fake
   let M = loadModule();
+  fieldsAfterRecord = async (admission, payload) => { await M.recordNote(admission); return M.dispatchFields(admission, payload); };
   const blobs = await startBlobs();
   const ghl = await startGhl();
   const decoy = await startDecoy();
   let clock = 1_000_000;
   const now = () => clock;
   const client = M.createAuthorityClient({ siteID: SITE, token: TOKEN, apiURL: blobs.origin, timeoutMs: 500, now });
+  /* Bones R3 ACCEPT: a reader whose clock is past every ownership window (admittedAt + 110 s + 1 s), to show the
+     post-expiry wording; the same fake service and records. */
+  const expiredReader = (Mod = M) => Mod.createAuthorityClient({ siteID: SITE, token: TOKEN, apiURL: blobs.origin, timeoutMs: 500, now: () => Date.now() + M.OWNER_WINDOW_FLOOR_MS + 1_000 });   // admittedAt is wall-clock time
   const transport = M.createFakeTargetTransport({ fetch: globalThis.fetch, origin: ghl.origin, fieldIds: FIELDS, timeoutMs: 400 });
   // A real-mode authority client (non-loopback apiURL, so the module treats it as real) whose traffic is routed to the Blob fake.
   const routing = (url, init) => guardFetch(String(url).replace('https://api.netlify.com', blobs.origin), init);
@@ -282,7 +300,7 @@ async function main() {
   async function toFieldsDefinite(fx, cl = client, tr = transport) {
     const a = await admit(fx, cl);
     const d1 = await M.dispatchNote(a.admission, tr, fx.payload);
-    const d2 = await M.dispatchFields(a.admission, fx.payload);
+    const d2 = await fieldsAfterRecord(a.admission, fx.payload);
     if (d1.kind !== 'definite' || d2.kind !== 'definite') throw new Error('dispatch not definite: ' + JSON.stringify([d1, d2]));
     return a;
   }
@@ -301,7 +319,7 @@ async function main() {
       const a = await admit(fx);
       check('A1 openAdmission committed returns an opaque, frozen admission handle', a.admission && Object.isFrozen(a.admission) && Object.keys(a.admission).length === 0 && Object.getPrototypeOf(a.admission) === null);
       const d1 = await M.dispatchNote(a.admission, transport, fx.payload);
-      const d2 = await M.dispatchFields(a.admission, fx.payload);
+      const d2 = await fieldsAfterRecord(a.admission, fx.payload);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
       const admittedOp = JSON.stringify(stored(fx.scope).op);
       const c = await M.closeVerified(v.token);
@@ -319,21 +337,37 @@ async function main() {
       check('A1 reader: "Recorded repair approval — checked as of <time>"', r.kind === 'checked' && r.text.startsWith('Recorded repair approval — checked as of ') && r.total === 18500, r);
     }
     // ======================================== A2 payload that is not admitted ===
-    { check('A2 an incomplete payload (complete:false) is not a valid payload', EV.validatePayload({ ...fixture().payload, complete: false }) === null);
+    /* Captain 2026-11-21: complete:false (approved with untouched "Not asked" rows) IS a valid payload; it renders
+       "Complete: false" and round-trips byte-exactly. A non-boolean complete is still refused. */
+    { const pf = EV.validatePayload({ ...fixture().payload, complete: false });
+      const bodyF = pf && EV.renderEvidence({ opId: 'op-a2-partial', admittedAt: '2026-11-21T12:00:00.000Z' }, pf);
+      const back = bodyF && EV.parseEvidence(bodyF);
+      check('A2 complete:false is a valid payload that renders "Complete: false" and parses back byte-exactly; complete "false" (a string) or missing is refused',
+        pf !== null && bodyF.split('\n').includes('Complete: false') && back && back.payload.complete === false && EV.payloadDigest(pf) !== EV.payloadDigest({ ...pf, complete: true })
+          && EV.validatePayload({ ...fixture().payload, complete: 'false' }) === null && EV.validatePayload((({ complete, ...rest }) => rest)(fixture().payload)) === null);
       const fx = fixture(); const a = await admit(fx); const before = ghl.log.length;
       const r = await M.dispatchNote(a.admission, transport, { ...fx.payload, total: 18501 });
       check('A2 a payload whose total differs from the admitted digest -> refused, nothing sent, nothing reserved', r.kind === 'refused' && r.reason === 'payload_mismatch' && ghl.log.length === before && (await M.dispatchNote(a.admission, transport, fx.payload)).kind === 'definite', r);
     }
     // =================================================== uncertain TARGET ===
     { const fx = fixture(); const a = await admit(fx);
+      const d1 = await M.dispatchNote(a.admission, transport, fx.payload);
+      const puts = ghlCount(['oppPut']);
+      const direct = await M.dispatchFields(a.admission, fx.payload);   // the note id NOT yet recorded (no recordNote)
+      check('R3-M1 the amount/approval-id PUT is refused until the note id is durably recorded (ADMITTED -> NOTED): note definite, fields refused note_not_recorded, zero PUTs; A still ADMITTED',
+        d1.kind === 'definite' && direct.kind === 'refused' && direct.reason === 'note_not_recorded' && ghlCount(['oppPut']) === puts && stored(fx.scope).state === 'ADMITTED', { d1, direct });
+    }
+    { const fx = fixture(); const a = await admit(fx);
       ghl.script([{ kind: 'notePost', status: 500, apply: true }]);
       const d1 = await M.dispatchNote(a.admission, transport, fx.payload);
       const puts = ghlCount(['oppPut']);
-      const d2 = await M.dispatchFields(a.admission, fx.payload);
+      const d2 = await fieldsAfterRecord(a.admission, fx.payload);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
       check('A3′ note 500 -> uncertain; fields refused (nothing sent); verify refused target_uncertain', d1.kind === 'uncertain' && d2.kind === 'refused' && ghlCount(['oppPut']) === puts && v.kind === 'refused' && v.reason === 'target_uncertain', { d1, d2, v });
       const r = await M.readRepairApproval(client, transport, fx.scope, fx.opportunityId);
-      check('A3′ A stays ADMITTED; reader: "Repair save needs review. Do not retry this approval."', stored(fx.scope).state === 'ADMITTED' && r.kind === 'needs_review' && r.text === 'Repair save needs review. Do not retry this approval.', r);
+      const rx = await M.readRepairApproval(expiredReader(), transport, fx.scope, fx.opportunityId);
+      check('A3′ A stays ADMITTED (no note id established); reader: "Saving repair estimate…" within the ownership window, "Repair save needs review. Do not retry this approval." after it (R3 ruling case 1)',
+        stored(fx.scope).state === 'ADMITTED' && r.kind === 'saving' && r.text === 'Saving repair estimate…' && rx.kind === 'needs_review' && rx.text === 'Repair save needs review. Do not retry this approval.', { r, rx });
       check('A3′ abandonUndispatched refused after an uncertain note (a TARGET was sent)', (await M.abandonUndispatched(a.admission)).kind === 'refused' && stored(fx.scope).state === 'ADMITTED');
     }
     { const fx = fixture(); const a = await admit(fx);
@@ -345,7 +379,7 @@ async function main() {
     { const fx = fixture(); const a = await admit(fx);
       await M.dispatchNote(a.admission, transport, fx.payload);
       ghl.script([{ kind: 'oppPut', status: 500, apply: true }]);
-      const d2 = await M.dispatchFields(a.admission, fx.payload);
+      const d2 = await fieldsAfterRecord(a.admission, fx.payload);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
       const o = ghl.opps.get(fx.opportunityId);
       check('A4′ fields 500 with values landed -> uncertain; verify refused even though GHL matches', d2.kind === 'uncertain' && v.kind === 'refused' && v.reason === 'target_uncertain' && o.customFields.some((f) => f.id === FIELDS.repairApprovalId && f.fieldValue === a.opId), { d2, v });
@@ -353,8 +387,8 @@ async function main() {
     { const fx = fixture(); const a = await admit(fx);
       await M.dispatchNote(a.admission, transport, fx.payload);
       ghl.script([{ kind: 'oppPut', status: 422 }]);
-      const d2 = await M.dispatchFields(a.admission, fx.payload);
-      check('A5′ fields 4xx -> uncertain (P-A: only 2xx is definite); blocking', d2.kind === 'uncertain' && (await M.verifyRepairTarget(a.admission, fx.payload)).kind === 'refused' && stored(fx.scope).state === 'ADMITTED');
+      const d2 = await fieldsAfterRecord(a.admission, fx.payload);
+      check('A5′ fields 4xx -> uncertain (P-A: only 2xx is definite); blocking (A NOTED: the note id is recorded)', d2.kind === 'uncertain' && (await M.verifyRepairTarget(a.admission, fx.payload)).kind === 'refused' && stored(fx.scope).state === 'NOTED');
     }
     { const fx = fixture(); const a = await admit(fx);
       ghl.script([{ kind: 'notePost', redirectTo: decoy.origin + '/landing' }]);
@@ -365,21 +399,21 @@ async function main() {
     { const fx = fixture(); const a = await admit(fx);
       await M.dispatchNote(a.admission, transport, fx.payload);
       ghl.script([{ kind: 'oppPut', onlyField: FIELDS.repairEstimate }]);
-      await M.dispatchFields(a.admission, fx.payload);
+      await fieldsAfterRecord(a.admission, fx.payload);
       const v1 = await M.verifyRepairTarget(a.admission, fx.payload);
       check('A6 a binding field missing after definite writes -> pending (missing_field), not HOLD', v1.kind === 'pending' && v1.reason === 'missing_field', v1);
     }
     { const fx = fixture(); const a = await admit(fx);
       ghl.script([{ kind: 'notePost', dropStore: true }]);
       await M.dispatchNote(a.admission, transport, fx.payload);
-      await M.dispatchFields(a.admission, fx.payload);
+      await fieldsAfterRecord(a.admission, fx.payload);
       const v1 = await M.verifyRepairTarget(a.admission, fx.payload);
       check('A7 zero E for opId -> pending (missing_evidence)', v1.kind === 'pending' && v1.reason === 'missing_evidence', v1);
     }
     { const fx = fixture(); const a = await admit(fx);
       ghl.script([{ kind: 'notePost', storeTwice: true }]);
       await M.dispatchNote(a.admission, transport, fx.payload);
-      await M.dispatchFields(a.admission, fx.payload);
+      await fieldsAfterRecord(a.admission, fx.payload);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
       check('A8″ a second identical E at another id is ignored (read by id only, N0) -> VERIFIED', v.kind === 'verified' && ghl.notes.get(fx.contactId).length === 2, { v: v.kind, notes: ghl.notes.get(fx.contactId).length });
     }
@@ -399,7 +433,7 @@ async function main() {
     { const fx = fixture(); const a = await admit(fx);
       ghl.script([{ kind: 'notePost', storeOn: 'contact-elsewhere' }]);
       await M.dispatchNote(a.admission, transport, fx.payload);
-      await M.dispatchFields(a.admission, fx.payload);
+      await fieldsAfterRecord(a.admission, fx.payload);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
       check('A9b the created-id note is on another contact (well-formed contactId ≠ admitted) -> terminal HOLD mismatch', v.kind === 'hold' && v.reason === 'mismatch', v);
     }
@@ -473,14 +507,16 @@ async function main() {
       blobs.bump(keyOf(fx.scope));
       const puts = blobs.puts();
       const c = await M.closeVerified(v.token);
-      check('A14 A moved after verification -> close refused by its own strong read; no write; A unchanged', c.kind === 'refused' && blobs.puts() === puts && stored(fx.scope).state === 'ADMITTED', c);
+      check('A14 A moved after verification -> close refused by its own strong read; no write; A unchanged (NOTED)', c.kind === 'refused' && blobs.puts() === puts && stored(fx.scope).state === 'NOTED', c);
     }
     { const fx = fixture(); const a = await toFieldsDefinite(fx);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
       blobs.script([{ stage: 'blob', method: 'PUT', reset: true }]);
       const puts = blobs.puts();
       const c = await M.closeVerified(v.token);
-      check('A15 close CAS ambiguous -> ambiguous; exactly one PUT, no retry; A still ADMITTED', c.kind === 'ambiguous' && blobs.puts() === puts + 1 && stored(fx.scope).state === 'ADMITTED', c);
+      /* Bones R3 ACCEPT (D3): an ambiguous close is classified by one strong read; still possible -> ONE fence of the same
+         state (NOTED -> NOTED, content unchanged, v+1) -> reported "fenced" (pending, never checked). */
+      check('A15 close CAS ambiguous -> classified: still possible -> ONE fence (NOTED stays NOTED, v+1); exactly two PUTs (close + fence), no retry; never checked', c.kind === 'fenced' && blobs.puts() === puts + 2 && stored(fx.scope).state === 'NOTED', c);
     }
     { const fx = fixture(); const a = await toFieldsDefinite(fx);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
@@ -491,13 +527,14 @@ async function main() {
       const r2 = await M2.closeVerified(v.token);
       const r3 = await M2.abandonUndispatched(a.admission);
       const rd = await M2.readRepairApproval(client2, transport2, fx.scope, fx.opportunityId);
-      check('A16′ restart (fresh module instance): old handle and token unusable; A stays ADMITTED; reader needs_review', r1.kind === 'refused' && r2.kind === 'refused' && r3.kind === 'refused' && stored(fx.scope).state === 'ADMITTED' && rd.kind === 'needs_review', { r1, r2, r3, rd });
+      const rdx = await M2.readRepairApproval(expiredReader(M2), transport2, fx.scope, fx.opportunityId);
+      check('A16′ restart (fresh module instance): old handle and token unusable; A stays NOTED; reader Saving within the window, Verification pending after it (recoverable)', r1.kind === 'refused' && r2.kind === 'refused' && r3.kind === 'refused' && stored(fx.scope).state === 'NOTED' && rd.kind === 'saving' && rdx.kind === 'pending_verification', { r1, r2, r3, rd, rdx });
     }
     { const fx = fixture(); const a = await admit(fx);
       blobs.bump(keyOf(fx.scope)); const before = ghl.log.length;
       const d = await M.dispatchNote(a.admission, transport, fx.payload);
       check('A18′ D1 strong read shows A ≠ ADMITTED(op, eAdm) -> not_sent; transport never called', d.kind === 'not_sent' && ghl.log.length === before, d);
-      check('A18′ after D1 refusal nothing further dispatches', (await M.dispatchNote(a.admission, transport, fx.payload)).kind === 'refused' && (await M.dispatchFields(a.admission, fx.payload)).kind === 'refused' && ghl.log.length === before);
+      check('A18′ after D1 refusal nothing further dispatches', (await M.dispatchNote(a.admission, transport, fx.payload)).kind === 'refused' && (await fieldsAfterRecord(a.admission, fx.payload)).kind === 'refused' && ghl.log.length === before);
     }
     { const fx = fixture(); const a = await admit(fx);
       await M.dispatchNote(a.admission, transport, fx.payload);
@@ -542,7 +579,7 @@ async function main() {
         globalThis.fetch = async (url, init) => { seen.push({ url: String(url), init }); return new Response(JSON.stringify(String(url).endsWith('/notes') ? { note: { id: 'note-prod-1' } } : { opportunity: {} }), { status: 200 }); };
         prod = M.createProductionTargetTransport({ fieldIds: FIELDS }); // created AFTER the stub: it captures the stub
         const d1 = await M.dispatchNote(a.admission, prod, fx.payload);
-        const d2 = await M.dispatchFields(a.admission, fx.payload);
+        const d2 = await fieldsAfterRecord(a.admission, fx.payload);
         globalThis.fetch = saved;
         const expectedNote = JSON.stringify({ body: EV.renderEvidence({ opId: a.opId, admittedAt: stored(fx.scope).op.admittedAt }, fx.payload) });
         const expectedPut = JSON.stringify({ customFields: [{ id: FIELDS.repairEstimate, field_value: 18500 }, { id: FIELDS.repairApprovalId, field_value: a.opId }] });
@@ -560,7 +597,7 @@ async function main() {
       const before = ghl.log.length; const gets = blobs.gets(); const r = {};
       try {
         r.note = await M.dispatchNote(a.admission, prod2, fx.payload);
-        r.fields = await M.dispatchFields(a.admission, fx.payload);
+        r.fields = await fieldsAfterRecord(a.admission, fx.payload);
         r.verify = await M.verifyRepairTarget(a.admission, fx.payload);
         r.reader = await M.readRepairApproval(client, prod2, fx.scope, fx.opportunityId);
       } finally { globalThis.fetch = saved; if (savedKey === undefined) delete process.env.GHL_PRIVATE_API_KEY; else process.env.GHL_PRIVATE_API_KEY = savedKey; }
@@ -572,7 +609,7 @@ async function main() {
     { // T2 (Bones finding 2): a FAKE transport with a real-mode (non-loopback apiURL) authority client -> refused before any TARGET request.
       const fx = fixture(); const a = await admit(fx, realMode); const before = ghl.log.length; const gets = blobs.gets();
       const d1 = await M.dispatchNote(a.admission, transport, fx.payload);
-      const d2 = await M.dispatchFields(a.admission, fx.payload);
+      const d2 = await fieldsAfterRecord(a.admission, fx.payload);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
       check('T2 fake transport + real-mode authority: dispatchNote refused transport_mode_mismatch at entry; no D1 read', d1.kind === 'refused' && d1.reason === 'transport_mode_mismatch' && blobs.gets() === gets, d1);
       check('T2 zero TARGET requests: fields and verify refused, the fake GHL saw nothing; A unchanged', d2.kind === 'refused' && v.kind === 'refused' && ghl.log.length === before && stored(fx.scope).state === 'ADMITTED', { d2, v, ghl: ghl.log.length - before });
@@ -586,15 +623,15 @@ async function main() {
     }
     // ===================================================== B: ordering ===
     { const fx = fixture(); const a = await admit(fx); const before = ghl.log.length;
-      const r0 = await M.dispatchFields(a.admission, fx.payload);
+      const r0 = await fieldsAfterRecord(a.admission, fx.payload);
       blobs.script([{ stage: 'blob', method: 'GET', hold: true }]);
       const pNote = M.dispatchNote(a.admission, transport, fx.payload);
-      const r1 = await M.dispatchFields(a.admission, fx.payload); // NOTE_RESERVED
+      const r1 = await fieldsAfterRecord(a.admission, fx.payload); // NOTE_RESERVED
       while (blobs.heldCount() === 0) await tick(); blobs.release();
       ghl.script([{ kind: 'notePost', hold: true }]);
       // note is now SENDING (held at GHL)
       await sleep(50);
-      const r2 = await M.dispatchFields(a.admission, fx.payload); // NOTE_SENDING
+      const r2 = await fieldsAfterRecord(a.admission, fx.payload); // NOTE_SENDING
       while (!ghl.release()) await tick();
       const dn = await pNote;
       check('B5 fields before NOTE_DEFINITE (NONE / NOTE_RESERVED / NOTE_SENDING) -> refused; no PUT sent', r0.kind === 'refused' && r1.kind === 'refused' && r2.kind === 'refused' && dn.kind === 'definite' && ghl.log.slice(before).every((e) => e.kind !== 'oppPut'), { r0, r1, r2, dn });
@@ -631,8 +668,8 @@ async function main() {
       const ab = await M.abandonUndispatched(a.admission);
       const reopen = await M.openAdmission(client, fx.scope, { operator: fx.payload.operator, opportunityId: fx.opportunityId, contactId: fx.contactId, preconditionDigest: HEX('a'), expectedResultHash: EV.payloadDigest(fx.payload) });
       const rd = await M.readRepairApproval(client, transport, fx.scope, fx.opportunityId);
-      check('B8b abandon CAS not applied -> release_unknown; A stays ADMITTED; a new admission refused; reader needs_review; no TARGET', ab.kind === 'release_unknown' && stored(fx.scope).state === 'ADMITTED' && reopen.kind === 'refused' && reopen.reason === 'scope_blocked' && rd.kind === 'needs_review' && ghl.log.slice(before).every((e) => e.kind === 'oppGet'), { ab, reopen, rd });
-      const after = [await M.dispatchNote(a.admission, transport, fx.payload), await M.dispatchFields(a.admission, fx.payload), await M.abandonUndispatched(a.admission)];
+      check('B8b abandon CAS not applied -> release_unknown; A stays ADMITTED; a new admission refused; reader Saving within the window; no TARGET', ab.kind === 'release_unknown' && stored(fx.scope).state === 'ADMITTED' && reopen.kind === 'refused' && reopen.reason === 'scope_blocked' && rd.kind === 'saving' && ghl.log.slice(before).every((e) => e.kind === 'oppGet'), { ab, reopen, rd });
+      const after = [await M.dispatchNote(a.admission, transport, fx.payload), await fieldsAfterRecord(a.admission, fx.payload), await M.abandonUndispatched(a.admission)];
       check('B8c (after B8b) the retired handle stays inert', after.every((x) => x.kind === 'refused'), after);
     }
     { const fx = fixture(); const a = await admit(fx);
@@ -645,7 +682,7 @@ async function main() {
       check('B9 abandon after the note reached SENDING -> refused; the note outcome is classified normally; A unchanged', ab.kind === 'refused' && dn.kind === 'definite' && stored(fx.scope).state === 'ADMITTED', { ab, dn });
     }
     { const fx = fixture(); const a = await admit(fx); await M.abandonUndispatched(a.admission); const before = ghl.log.length;
-      const after = [await M.dispatchNote(a.admission, transport, fx.payload), await M.dispatchFields(a.admission, fx.payload), await M.verifyRepairTarget(a.admission, fx.payload)];
+      const after = [await M.dispatchNote(a.admission, transport, fx.payload), await fieldsAfterRecord(a.admission, fx.payload), await M.verifyRepairTarget(a.admission, fx.payload)];
       check('B10 dispatch / verify after RETIRED -> refused; nothing sent', after.every((x) => x.kind === 'refused') && ghl.log.length === before, after);
     }
     // ====================================== B: pending vs terminal HOLD ===
@@ -771,7 +808,7 @@ async function main() {
       const fxV = fixture(); const a = await admit(fxV);
       await M.dispatchNote(a.admission, transport, fxV.payload);
       ghl.script([{ kind: 'oppPut', onlyField: FIELDS.repairEstimate }]);
-      await M.dispatchFields(a.admission, fxV.payload);
+      await fieldsAfterRecord(a.admission, fxV.payload);
       const v1 = await M.verifyRepairTarget(a.admission, fxV.payload);
       clock += 11_000;
       const v2 = await M.verifyRepairTarget(a.admission, fxV.payload);
@@ -808,7 +845,7 @@ async function main() {
     { const fx = fixture(); const a = await admit(fx);
       await M.dispatchNote(a.admission, transport, fx.payload);
       ghl.script([{ kind: 'oppPut', onlyField: FIELDS.repairEstimate }, { kind: 'noteGet', hide: true }]);
-      await M.dispatchFields(a.admission, fx.payload);
+      await fieldsAfterRecord(a.admission, fx.payload);
       const v1 = await M.verifyRepairTarget(a.admission, fx.payload);
       ghl.opps.get(fx.opportunityId).customFields.push({ id: FIELDS.repairApprovalId, fieldValue: a.opId });
       clock += 1000;
@@ -817,7 +854,7 @@ async function main() {
     }
     { const fx = fixture(); const a = await admit(fx);
       ghl.script([{ kind: 'notePost', respond: (note) => ({ note: { id: 'noteNeverStored01', body: note.body } }) }]);
-      await M.dispatchNote(a.admission, transport, fx.payload); await M.dispatchFields(a.admission, fx.payload);
+      await M.dispatchNote(a.admission, transport, fx.payload); await fieldsAfterRecord(a.admission, fx.payload);
       const vs = [];
       for (let i = 0; i < 3; i++) { vs.push(await M.verifyRepairTarget(a.admission, fx.payload)); clock += 1000; }
       const v4 = await M.verifyRepairTarget(a.admission, fx.payload);
@@ -858,7 +895,7 @@ async function main() {
       let d1, d2, v, c;
       try {
         const prod = M.createProductionTargetTransport({ fieldIds: FIELDS });
-        d1 = await M.dispatchNote(a.admission, prod, fx.payload); d2 = await M.dispatchFields(a.admission, fx.payload);
+        d1 = await M.dispatchNote(a.admission, prod, fx.payload); d2 = await fieldsAfterRecord(a.admission, fx.payload);
         v = await M.verifyRepairTarget(a.admission, fx.payload);
         c = v.kind === 'verified' ? await M.closeVerified(v.token) : null;
       } finally { globalThis.fetch = saved; if (savedKey === undefined) delete process.env.GHL_PRIVATE_API_KEY; else process.env.GHL_PRIVATE_API_KEY = savedKey; }
@@ -872,14 +909,14 @@ async function main() {
       const evSrc = fs.readFileSync(path.join(APP, 'netlify', 'functions', 'lib', 'repair-evidence.ts'), 'utf8');
       const gets = [...src.matchAll(/ghlCall\(t, "GET", `([^`]*)`/g)].map((m) => m[1]);
       const noSearch = !/Operation: \$\{|notesForOperation|notesListComplete|\.notes\b/.test(src + evSrc);
-      check('G3 static: the module issues only opportunity GETs and one note-by-id GET shape; no notes-list read or text search for E',
-        gets.length === 3 && gets.filter((g) => g.endsWith('/notes/${encodeURIComponent(noteId)}')).length === 1 && gets.every((g) => !/\/notes$/.test(g)) && noSearch && !('notesForOperation' in EV) && !('notesListComplete' in EV), { gets, noSearch });
+      check('G3 static: the module issues only opportunity GETs (verify pass, reader, Check again) and one note-by-id GET shape; no notes-list read or text search for E',
+        gets.length === 4 && gets.filter((g) => g.endsWith('/notes/${encodeURIComponent(noteId)}')).length === 1 && gets.every((g) => !/\/notes$/.test(g)) && noSearch && !('notesForOperation' in EV) && !('notesListComplete' in EV), { gets, noSearch });
     }
     // ===================== I: a usable created-note id is required and bound (Bones finding 3) ===
     { const fx = fixture(); const a = await admit(fx); const before = ghl.log.length;
       ghl.script([{ kind: 'notePost', respond: () => ({ note: {} }) }]);
       const d1 = await M.dispatchNote(a.admission, transport, fx.payload);
-      const d2 = await M.dispatchFields(a.admission, fx.payload);
+      const d2 = await fieldsAfterRecord(a.admission, fx.payload);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
       check('I1 note 2xx without an id -> halted created_note_id_unusable; fields refused with no PUT; verify refused (no token)',
         d1.kind === 'halted' && d1.reason === 'created_note_id_unusable' && d2.kind === 'refused' && v.kind === 'refused' && ghl.log.slice(before).every((e) => e.kind !== 'oppPut'), { d1, d2, v });
@@ -887,7 +924,8 @@ async function main() {
       const ab = await M.abandonUndispatched(a.admission);
       check('I1 the note may exist: never re-created (second note dispatch refused, one POST) and abandonment refused', again.kind === 'refused' && ab.kind === 'refused' && ghl.log.slice(before).filter((e) => e.kind === 'notePost').length === 1, { again, ab });
       const rd = await M.readRepairApproval(client, transport, fx.scope, fx.opportunityId);
-      check('I1 the admission keeps blocking: A stays ADMITTED; reader needs_review', stored(fx.scope).state === 'ADMITTED' && rd.kind === 'needs_review', rd);
+      const rdx = await M.readRepairApproval(expiredReader(), transport, fx.scope, fx.opportunityId);
+      check('I1 the admission keeps blocking: A stays ADMITTED; reader Saving within the window, Needs review after it', stored(fx.scope).state === 'ADMITTED' && rd.kind === 'saving' && rdx.kind === 'needs_review', { rd, rdx });
     }
     for (const [label, respond] of [
       ['no note object', () => ({ id: 'note-top-level' })],
@@ -900,12 +938,12 @@ async function main() {
       const fx = fixture(); const a = await admit(fx); const before = ghl.log.length;
       ghl.script([{ kind: 'notePost', respond }]);
       const d1 = await M.dispatchNote(a.admission, transport, fx.payload);
-      const d2 = await M.dispatchFields(a.admission, fx.payload);
+      const d2 = await fieldsAfterRecord(a.admission, fx.payload);
       check(`I2 note 2xx with ${label} -> halted; no fields PUT`, d1.kind === 'halted' && d2.kind === 'refused' && ghl.log.slice(before).every((e) => e.kind !== 'oppPut'), { d1, d2 });
     }
     { const fx = fixture(); const a = await admit(fx);
       await M.dispatchNote(a.admission, transport, fx.payload);
-      const d2 = await M.dispatchFields(a.admission, fx.payload);
+      const d2 = await fieldsAfterRecord(a.admission, fx.payload);
       ghl.script([{ kind: 'noteGet', shape: (n) => ({ note: { ...n, id: 'noteAnswersAsOther1' } }) }]);
       const v = await M.verifyRepairTarget(a.admission, fx.payload);
       check('I3′ the by-ID response names a different (well-formed) note id than requested -> HOLD mismatch, no token', d2.kind === 'definite' && v.kind === 'hold' && v.reason === 'mismatch', { d2, v });
@@ -918,11 +956,17 @@ async function main() {
     { const ill = blobs.transitions.filter((t) => !(
         ((t.from === 'absent' || t.from === 'IDLE' || t.from === 'COMPLETED') && t.to === 'ADMITTED')
         || (t.from === 'ADMITTED' && t.to === 'HELD_RECOVERY')
-        || (t.from === 'ADMITTED' && t.to === 'COMPLETED' && t.next && t.next.op && t.next.op.opId === t.prevOpId)
+        || (t.from === 'ADMITTED' && t.to === 'NOTED' && t.next && t.next.op && t.next.op.opId === t.prevOpId)
+        || ((t.from === 'NOTED' || t.from === 'VERIFY_PENDING') && t.to === 'COMPLETED' && t.next && t.next.op && t.next.op.opId === t.prevOpId)
+        || (t.from === 'NOTED' && (t.to === 'VERIFY_PENDING' || t.to === 'HELD_RECOVERY') && t.next && t.next.op && t.next.op.opId === t.prevOpId)
+        || (t.from === 'VERIFY_PENDING' && t.to === 'HELD_RECOVERY' && t.next && t.next.op && t.next.op.opId === t.prevOpId)
+        || ((t.from === 'ADMITTED' || t.from === 'NOTED' || t.from === 'VERIFY_PENDING') && t.to === t.from && t.next && t.next.op && t.next.op.opId === t.prevOpId)   // a fence: same state kind, same op
         || (t.from === 'ADMITTED' && t.to === 'IDLE' && t.next && t.next.last && t.next.last.outcome === 'abandoned_undispatched' && t.next.last.opId === t.prevOpId)));
-      check('A17 every Blob transition in this run is allowed: COMPLETED only from ADMITTED(same op); IDLE only as abandoned_undispatched; no delete', ill.length === 0 && blobs.transitions.some((t) => t.to === 'COMPLETED'), ill.slice(0, 3));
+      check('A17 every Blob transition in this run is allowed (R3): COMPLETED only from NOTED or VERIFY_PENDING (same op), never from ADMITTED; a fence keeps its state kind; IDLE only as abandoned_undispatched; no delete',
+        ill.length === 0 && blobs.transitions.some((t) => t.to === 'COMPLETED') && !blobs.transitions.some((t) => t.from === 'ADMITTED' && t.to === 'COMPLETED'), ill.slice(0, 3));
       const fns = Object.keys(M).filter((k) => typeof M[k] === 'function').sort().join(',');
-      check('A17 exported functions = accepted nine + completion operations', fns === ['abandonUndispatched', 'authorityKey', 'canonicalJson', 'classifyUncertainOpen', 'closeVerified', 'createAuthorityClient', 'createFakeTargetTransport', 'createProductionTargetTransport', 'dispatchFields', 'dispatchNote', 'fenceUncertainOpen', 'labelHeldRecovery', 'openAdmission', 'parseAuthorityText', 'readAuthority', 'readRepairApproval', 'verifyRepairTarget'].join(','), fns);
+      check('A17 exported functions = accepted nine + completion operations + the R3 operations (recordNote, concludeOwner, reverifyPending); the helpers ownerUntilMs and priorDigest are module-private (B15-05 F8; same list as test-blob-authority F8)', fns === ['abandonUndispatched', 'authorityKey', 'canonicalJson', 'classifyUncertainOpen', 'closeVerified', 'createAuthorityClient', 'createFakeTargetTransport', 'createProductionTargetTransport', 'dispatchFields', 'dispatchNote', 'fenceUncertainOpen', 'labelHeldRecovery', 'openAdmission', 'parseAuthorityText', 'readAuthority', 'readRepairApproval', 'verifyRepairTarget',
+        /* Bones R3 ACCEPT additions */ 'concludeOwner', 'recordNote', 'reverifyPending'].sort().join(','), fns);
       check('hygiene: every fake-GHL request carried the synthetic bearer token and the Version header; no other origin reached', ghl.log.every((e) => (e.auth === 'Bearer synthetic-fake-transport' || e.auth === 'Bearer synthetic-server-ghl-credential') && e.version === '2021-07-28') && decoy.hits.length === 0);
       check('hygiene: every GHL write was a note POST or the two-field opportunity PUT (no other method or path)', ghl.log.every((e) => e.kind !== 'other'));
       check('hygiene: the network guard blocked nothing (no request left loopback)', blocked.length === 0, blocked);

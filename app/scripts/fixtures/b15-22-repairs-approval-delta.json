@@ -1,0 +1,34 @@
+{
+  "_comment": "S8-RA RE-CHAINED for the combined integration (INV-104 port f795ffc + main 53b7298 + core 90c7edf): chained AFTER S8-INV104. write-note-guard.ts now chains from S8-INV104 to; the other files from the bytes the earlier amendments leave expected. Original core fixture: B15-22 S8 amendment S8-RA: repairs approval on the selected deal (Jess D1-D4, Captain GO 2026-11-20; Bones D6 ruling 2026-11-20 accepts this test-and-pin approach, subject to exact-candidate review). FOUR protected changes, each chained from the bytes every earlier amendment leaves expected (main d54b93f; no earlier link touches any of them); no addition. Plus ONE reviewed write-count amendment for N3 (Seller Call's one-click Confirm note). Every earlier amendment and the base manifest are unchanged.",
+  "candidate": "combined integration b15-repairs-integration (base f795ffc + 53b7298 + 90c7edf)",
+  "changes": {
+    "src/lib/repair-estimation/persist.ts": {
+      "from": "dbe73d5a966987fbe6e6eab23760e140cf257ab025115dcf4243ad73d083fb84",
+      "to": "375d72cdd5754f0f2be34ffa2d683bf80b8ce1be261b997a718557a26051a2fe",
+      "reason": "D6 writer: after a CONFIRMED setRepairEstimate, append the deal-and-amount approval note (iaos-repair-approval-v1, Kind underwriting_approve) for the stored amount, $0 included, to the deal's contact from the readback. A note failure after the save returns not-ok (stage unverified, written true) and never claims approval. No other write; the Opportunity write and its gate are unchanged. Proven by test-repair-persist.cjs section 10."
+    },
+    "src/lib/ghl.ts": {
+      "from": "b4934e9ea30205cac53757050de3639925ed2246c754dffccc6c0bdb0303a0be",
+      "to": "79ef2812956f98a1b0c6a2ad1a7038254451edf8f6d4f76ee9c408d933310a56",
+      "reason": "setRepairEstimate also returns the deal's contactId from its existing readback (named return type RepairEstimateReadback). No new request, no write change."
+    },
+    "netlify/functions/lib/write-note-guard.ts": {
+      "from": "0091181db9a0b41d252e186b9095ae9558ff0ca4bb840b5f8b2029d01cfb4ea1",
+      "to": "9e4e31376510c5839c3592b5fa3c4b1e8d72fb7b71a0557d0a7aa6096b81a182",
+      "reason": "D4: the repairs approval note is a declared carrier; accepted only for a deal owned by this contact (common check) and only when its amount equals the deal's CURRENT repair total read fresh; otherwise refused before anything is sent. REPAIR joins the undeclared-carrier refusal, so the Test-only evidence note cannot be posted as a plain note. Proven by test-repair-approval-guard.cjs."
+    },
+    "netlify/functions/lib/production-write-scope.ts": {
+      "from": "2fae8f72decf26baa227e129b655a96b5d40cb18f8f549a21143cb047ac91594",
+      "to": "bc32ec6066b024f18ca1fbd36b9bbf811dac9e347ccda24c2efd93c777be79ba",
+      "reason": "D1: the repairs approval note is a classified carrier, REFUSED in Production unconditionally (allow: null; hosted writes need a separate authorization). No other scope change."
+    }
+  },
+  "additions": {},
+  "writeCountAmendments": {
+    "src/pages/SellerCallWorkspace.tsx": {
+      "from": 26,
+      "to": 27,
+      "reason": "Seller Call's one deliberate Confirm writes the repairs approval note (ghl.notes.create) for the deal and amount shown, after a fresh read of the deal; the server guard re-checks both. Approves repairs only."
+    }
+  }
+}

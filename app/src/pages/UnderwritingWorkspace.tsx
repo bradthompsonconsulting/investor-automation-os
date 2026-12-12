@@ -39,7 +39,7 @@ import { computeRepairEstimate, RepairInputError } from "../lib/repair-estimatio
    calculation core are untouched; this surface no longer reads the table
    directly. */
 import {
-  applyAmount, applyCondition, applyQuantity, EMPTY_ANSWER, EMPTY_MISC,
+  applyAmount, applyCondition, applyQuantity, approvalReadiness, EMPTY_ANSWER, EMPTY_MISC,
   operatorEstimate, OPERATOR_PROVENANCE_LABEL, OPERATOR_ROWS, parseKnownAmount, parseQuantity,
   quantitySpecFor, UNANSWERED_ALLOWANCE_LABEL,
 } from "../lib/repair-estimation/operator-model";
@@ -58,7 +58,7 @@ import { MiscRepairRow, RepairEstimateSummary } from "../components/RepairEstima
    (Contact-only by its own deliberate design) is unaffected. */
 import { persistApprovedRepairTotalToOpportunity, persistGate } from "../lib/repair-estimation/persist";
 import type { PersistResult, RepairApproval } from "../lib/repair-estimation/persist";
-import { REPAIR_APPROVAL_APPROVE_LABEL, REPAIR_APPROVAL_SAVING_TEXT, fetchRepairApprovalStatus, repairApprovalAvailable, recordedRepairTotalText, repairApprovalDraftNotice, repairApprovalReasonText, saveRepairApproval, type RepairApprovalSaveResult, type RepairApprovalStatus } from "../lib/repair-approval-client";
+import { REPAIR_APPROVAL_APPROVE_LABEL, REPAIR_APPROVAL_CHECK_AGAIN_LABEL, REPAIR_APPROVAL_SAVING_TEXT, recheckRepairApproval, type RepairRecheckResult, fetchRepairApprovalStatus, repairApprovalAvailable, recordedRepairTotalText, repairApprovalDraftNotice, repairApprovalReasonText, saveRepairApproval, type RepairApprovalSaveResult, type RepairApprovalStatus } from "../lib/repair-approval-client";
 import { PROVISIONAL_HEADLINE } from "../lib/provisional-repairs";
 import ArvCompsWorkspace from "../components/ArvCompsWorkspace";
 /* B15-22 / INV-131: which Seller MAO counts. Wording only; the recorded value
@@ -138,8 +138,8 @@ const LEVEL_LABEL: Record<string, string> = {
  * Unmapped keys fall back to the raw name rather than disappearing.
  */
 const ASSUMPTION_LABEL: Record<string, string> = {
-  sellingCostPct: "Selling Cost Percentage",
-  closingCost: "Closing Cost Estimate",
+  sellingCostPct: "End-Buyer Selling Cost Percentage",
+  closingCost: "End-Buyer Closing Cost Estimate",
   monthlyCarry: "Monthly Holding Cost",
   holdMonths: "Hold Period",
   buyerProfitPct: "Buyer Profit Percentage",
@@ -600,7 +600,7 @@ function EstimatorRow({ row, answer, onCondition, onAmount, onQuantity }: {
  * confirmed write the page RE-READS the contact rather than patching its own
  * copy.
  */
-function RepairEstimator({ opportunityId, onPersisted }: {
+function RepairEstimator({ opportunityId, onPersisted, onEstimate }: {
   /* INV-70 / B9-07A Phase 2 — the approved total now persists here, not to
      the Contact, so this component no longer needs a contactId prop at
      all (removed). Required (not optional): this component only ever
@@ -608,6 +608,9 @@ function RepairEstimator({ opportunityId, onPersisted }: {
      one identified Opportunity on screen before rendering its children. */
   opportunityId: string;
   onPersisted: () => void;
+  /* Seller Workspace Part 2: REPORT ONLY -- the total and unresolved count as computed below, for Seller Call's private
+     reserve. It changes nothing here (no math, no approval, no write). Underwriting does not pass it. */
+  onEstimate?: (e: { total: number; unresolved: number }) => void;
 }) {
   const approvalActive = repairApprovalAvailable(); // server-confirmed (iaos-runtime-config), never a browser-side environment
   const [answers, setAnswers] = useState<Answers>({});
@@ -685,6 +688,9 @@ function RepairEstimator({ opportunityId, onPersisted }: {
       return { ok: false as const, message: e instanceof RepairInputError ? e.message : String(e) };
     }
   }, [answers, misc]);
+  useEffect(() => {
+    if (computed.ok) onEstimate?.({ total: computed.result.total, unresolved: computed.result.estimate.unpricedRisks.length });
+  }, [computed, onEstimate]);
 
   if (!computed.ok) {
     return (
@@ -837,9 +843,18 @@ function RepairEstimator({ opportunityId, onPersisted }: {
  * the reader's, labelled as recorded, and is kept apart from the editable
  * estimate (Jess, 2026-10-22).
  */
-function RepairApprovalActions({ opportunityId, answers, misc, total, incomplete, revision, onPersisted }: {
+/* Captain 2026-11-21 (Brad's acceptance case): Approve follows `approvable` -- at least one explicit answer, nothing
+   unresolved but untouched "Not asked" rows, which stay unknown and out of the total. An entirely blank estimate, an
+   invalid amount or a cleared condition keeps it disabled with the provisional headline. The server applies the same
+   rule (recomputeRepairs) and records whether every row was answered. */
+function RepairApprovalActions({ opportunityId, answers, misc, total, incomplete: allAnswered, revision, onPersisted }: {
   opportunityId: string; answers: Answers; misc: MiscAnswer; total: number; incomplete: boolean; revision: number; onPersisted: () => void;
 }) {
+  /* `allAnswered` (the estimate's own `incomplete`) is kept only for the prop's shape: approval follows the shared
+     approvalReadiness rule over the same answers, which the server recompute also applies. */
+  void allAnswered;
+  const { approvable, notAskedRows } = approvalReadiness(answers, misc);
+  const incomplete = !approvable;
   const [save, setSave] = useState<{ status: "idle" } | { status: "saving" } | { status: "done"; result: RepairApprovalSaveResult; revision: number }>({ status: "idle" });
   const [status, setStatus] = useState<RepairApprovalStatus | null>(null);
   const inFlight = useRef(false);
@@ -882,7 +897,24 @@ function RepairApprovalActions({ opportunityId, answers, misc, total, incomplete
   const saving = save.status === "saving";
   const done = save.status === "done" && save.revision === revision ? save.result : null;
   const settled = done !== null && done.outcome !== "not_sent"; // verified, blocked or unknown: no second submit of this estimate
-  const blockedNow = status?.kind === "needs_review";
+  /* Bones R3 ACCEPT: Saving (the save still owns it), Verification pending (Check again) and Needs review all block a
+     new approval of this deal. */
+  const blockedNow = status?.kind === "needs_review" || status?.kind === "saving" || status?.kind === "pending_verification";
+  const [recheck, setRecheck] = useState<{ status: "idle" } | { status: "checking" } | { status: "done"; result: RepairRecheckResult }>({ status: "idle" });
+  const recheckInFlight = useRef(false);
+  useEffect(() => { setRecheck({ status: "idle" }); recheckInFlight.current = false; }, [opportunityId]);
+  async function checkAgain() {
+    if (recheckInFlight.current || status?.kind !== "pending_verification") return; // explicit; one request per press
+    const thisVisit = visit.current;
+    recheckInFlight.current = true;
+    setRecheck({ status: "checking" });
+    const result = await recheckRepairApproval(opportunityId);
+    if (visit.current !== thisVisit) return;
+    recheckInFlight.current = false;
+    setRecheck({ status: "done", result });
+    if (result.outcome === "checked") onPersisted();
+    await refreshStatus(thisVisit);
+  }
   const disabled = saving || incomplete || blockedNow || settled;
   const reasonText = status?.kind === "not_verified" ? repairApprovalReasonText(status.reason) : null;
   const draftNotice = repairApprovalDraftNotice(status, { total, incomplete, edited: revision > 0 });
@@ -903,6 +935,11 @@ function RepairApprovalActions({ opportunityId, answers, misc, total, incomplete
         {saving ? "Saving…" : REPAIR_APPROVAL_APPROVE_LABEL}
       </button>
       {incomplete ? <span data-testid="repair-approval-incomplete" style={{ fontSize: "12px", color: "#F59E0B" }}>{PROVISIONAL_HEADLINE}</span> : null}
+      {!incomplete && notAskedRows > 0 ? (
+        <span data-testid="repair-approval-not-asked" style={{ fontSize: "12px", color: "#94A3B8" }}>
+          {`${notAskedRows} ${notAskedRows === 1 ? "row is" : "rows are"} Not asked -- unknown, not in this total.`}
+        </span>
+      ) : null}
       {saving ? (
         <span style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "#64748B" }}>
           <Loader2 size={13} className="animate-spin" /> {REPAIR_APPROVAL_SAVING_TEXT}
@@ -918,6 +955,16 @@ function RepairApprovalActions({ opportunityId, answers, misc, total, incomplete
           {status.kind === "unavailable" ? "Repair approval could not be verified" : status.text}
           {reasonText ? `. ${reasonText}` : null}
         </span>
+      ) : null}
+      {status?.kind === "pending_verification" ? (
+        <button data-testid="repair-approval-check-again" onClick={() => void checkAgain()} disabled={recheck.status === "checking"}
+          style={{ padding: "6px 12px", borderRadius: "8px", fontSize: "12px", fontWeight: 600, cursor: recheck.status === "checking" ? "not-allowed" : "pointer",
+            border: "1px solid rgba(245,158,11,0.45)", background: "rgba(245,158,11,0.10)", color: "#F59E0B" }}>
+          {recheck.status === "checking" ? "Checking…" : REPAIR_APPROVAL_CHECK_AGAIN_LABEL}
+        </button>
+      ) : null}
+      {recheck.status === "done" && recheck.result.outcome !== "checked" ? (
+        <span data-testid="repair-approval-recheck-result" style={{ fontSize: "12px", color: "#F59E0B" }}>{recheck.result.outcome === "not_sent" ? recheck.result.error : recheck.result.text}</span>
       ) : null}
       {status?.kind === "checked" ? (
         <span data-testid="repair-approval-recorded-total" style={{ fontSize: "12px", color: "#94A3B8" }}>{recordedRepairTotalText(status.total)}</span>
@@ -1284,7 +1331,8 @@ export default function UnderwritingWorkspace() {
           Comp detail stays session-only; explicit approval writes the selected
           Opportunity ARV, then appends its Contact-note ledger. */}
       {contact && (screen.state === "resolved" || screen.state === "unresolved" || screen.state === "configuration_error") ? (
-        <ArvCompsWorkspace contact={contact} opportunityId={screen.opportunity.id} currentArv={screen.state === "configuration_error" ? null : screen.known.arv} />
+        /* INV-131 selected property: keyed by the deal, so an imported file never follows the rep to another deal. */
+        <ArvCompsWorkspace key={screen.opportunity.id} contact={contact} opportunityId={screen.opportunity.id} currentArv={screen.state === "configuration_error" ? null : screen.known.arv} />
       ) : null}
 
       {screen.state === "loading" ? (
@@ -1516,3 +1564,6 @@ export default function UnderwritingWorkspace() {
     </Shell>
   );
 }
+
+/* Seller Workspace Part 2: the SAME estimator (math and approval unchanged), shown inline on Seller Call. */
+export { RepairEstimator };

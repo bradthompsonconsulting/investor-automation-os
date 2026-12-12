@@ -1,0 +1,24 @@
+{
+  "_comment": "B15-22 S8 INV-104 amendment (test-only), RE-CHAINED for the forward port onto main d54b93f (S8-INV104). Each entry applies only when its `from` is exactly the bytes every earlier amendment (incl. S8-LO and S8-B12) now leaves expected; earlier manifests and amendments are unchanged. ghl-write.ts is re-derived because main changed it (One Login) after INV-104 was accepted; the other two files are byte-identical to the accepted INV-104 blobs, so their from/to are unchanged.",
+  "candidate": "INV-104 forward port of accepted 212f010bdc0f199ac05ba782f03cf656f501f5bc onto main d54b93f42b97ca6f811726c04b02a598fbcd3fa8 (hashes LF-normalized)",
+  "supersedes": "the 212f010 fixture (chained from pre-One-Login bytes: ghl-write.ts d36f8dc8... -> 6a29e145...)",
+  "review": "Pending Bones focused review of the re-chained delta",
+  "changes": {
+    "netlify/functions/ghl-write.ts": {
+      "from": "e773fe6b77dcc6f8a3d6bc4b5c6d23025cc43be931acb353801393245984e8cc",
+      "to": "d7f12d919a5009c7372d35dcc396dc415af16aae6a52af40ba70eda478fbaa4a",
+      "reason": "INV-104: a readiness / acceptance refusal from the ledger guard is returned as a definite pre-send refusal (RefusedBeforeSend 409, outcome not_sent) carrying its code and reasons; no other path changes."
+    },
+    "netlify/functions/lib/ghl-write-boundary.ts": {
+      "from": "0c74f411773747864156e8e30ea04a50fa99013bb5d194b504a7e3c828c56ab0",
+      "to": "5ceaaa3d0ca030668171e1de4efe14834f7ed2f416efaf3cc1310dd3ce1ac21e",
+      "reason": "INV-104: one new READ, policyValues() -- GET /locations/:id/customValues filtered to the configured customValues ids (as ghl-underwriting-policy serves them); no write path changes."
+    },
+    "netlify/functions/lib/write-note-guard.ts": {
+      "from": "2a829cf378f103998da0961767695d468ff45f66b83436e33ab82d2e4a554931",
+      "to": "0091181db9a0b41d252e186b9095ae9558ff0ca4bb840b5f8b2029d01cfb4ea1",
+      "reason": "INV-104: an accept outcome note additionally requires Offer Readiness derived from fresh records (effectiveStatus OFFER_READY: objective, or a CURRENT override); a readiness decision note must be current against fresh evidence, \"approved\" only with objective OFFER_READY, an override with its reason. Existing ownership, already-agreed and price-match guards unchanged and first."
+    }
+  },
+  "additions": {}
+}

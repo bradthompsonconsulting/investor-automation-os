@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { getConfig, UNDER_CONTRACT_STAGE_NOT_PROVISIONED } from "../../../shared/ghl-config";
 import type { FieldWrite } from "./write-contracts";
+import { serverRepairAuthority } from "./repair-approval-integration";
+import type { RepairAuthorityVerdict } from "../../../src/lib/repair-approval-ledger";
 export function digest(value: string) { return createHash("sha256").update(value).digest("hex"); }
 export class WriteUncertain extends Error {}
 /**
@@ -52,6 +54,22 @@ export class GhlBoundary {
     const data = await this.call(`/contacts/${id}/notes`);
     if (!Array.isArray(data.notes) || data.notes.some((n: any) => typeof n.body !== "string")) throw new Error("Notes readback is ambiguous");
     return data.notes as { id: string; body: string; dateAdded?: string }[];
+  }
+  /**
+   * INV-104: the location's underwriting policy, read fresh (GET only) for the server's Offer Readiness check.
+   * Exactly the configured customValues ids are kept, as `ghl-underwriting-policy` serves them; a malformed reply is
+   * refused (the caller fails closed).
+   */
+  /** Bones R3 ACCEPT: this deal's Underwriting repair authority (the server reader repair-approval-status serves), for
+   *  the readiness / acceptance path. Inactive outside the enabled environment; unreadable there on any failure. */
+  async repairAuthority(opportunityId: string): Promise<RepairAuthorityVerdict> { return serverRepairAuthority(opportunityId); }
+  async policyValues() {
+    const data = await this.call(`/locations/${this.locationId}/customValues`);
+    if (!Array.isArray(data?.customValues)) throw new Error("Policy readback is ambiguous");
+    const allowed = new Set<string>(Object.values(getConfig(process.env.IAOS_ENV).customValues));
+    return data.customValues
+      .filter((v: any) => typeof v?.id === "string" && allowed.has(v.id))
+      .map((v: any) => ({ id: v.id as string, value: String(v.value ?? "") }));
   }
   async fields(kind: "contact" | "opportunity", id: string, fields: FieldWrite[], hooks?: DispatchHooks) {
     const preRead = await (kind === "contact" ? this.contact(id) : this.opportunity(id));

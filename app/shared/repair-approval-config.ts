@@ -31,6 +31,7 @@ export type RepairApprovalConfig = Readonly<{
   approvalFieldId: Readonly<Record<"test" | "production", string>>;
   /** Re-read passes after both writes are definite (the module allows at most 3 in 10 s). */
   verifyPassDelayMs: number;
+  ownership: OwnershipConfig;
   /** Whole-save deadline (deadline proposal r3 + r4). PROVISIONAL Test settings, not validated latency bounds. */
   saveDeadline: SaveDeadlineConfig;
 }>;
@@ -55,11 +56,17 @@ export type SaveDeadlineConfig = Readonly<{
   floorsMs: Readonly<{ claim: number; opportunityRead: number; admission: number; notePost: number; fieldsPut: number; verifyPass: number; close: number }>;
 }>;
 
+/** Local ownership window of one admitted save (Bones R3 ACCEPT, 2026-11-22): op.admittedAt + maxSaveDurationMs +
+ *  marginMs, for ADMITTED and NOTED alike. It controls local ownership and recovery only -- never GHL settlement (a
+ *  PUT may still land after it). */
+export type OwnershipConfig = Readonly<{ maxSaveDurationMs: number; marginMs: number }>;
+
 export const REPAIR_APPROVAL_CONFIG: RepairApprovalConfig = Object.freeze({
   enabled: true,
   environments: Object.freeze(["test"]),
   approvalFieldId: Object.freeze({ test: REPAIR_APPROVAL_TEST_FIELD_ID, production: REPAIR_APPROVAL_FIELD_NOT_PROVISIONED }),
   verifyPassDelayMs: 1500,
+  ownership: Object.freeze({ maxSaveDurationMs: 50_000, marginMs: 60_000 }),
   saveDeadline: Object.freeze({
     budgetMs: 50_000,
     responseReserveMs: 5_000,
@@ -76,6 +83,17 @@ export const REPAIR_APPROVAL_CONFIG: RepairApprovalConfig = Object.freeze({
     floorsMs: Object.freeze({ claim: 49_000, opportunityRead: 46_000, admission: 36_000, notePost: 28_000, fieldsPut: 22_000, verifyPass: 14_000, close: 12_000 }),
   }),
 });
+
+/**
+ * Stable configuration semantics (Bones R3 ACCEPT): no configuration change may make an owner eligible for recovery
+ * EARLIER than the window it was admitted under. Every record admitted so far was admitted under 50 s + 60 s, so the
+ * window used is never shorter than that floor, and never shorter than the configured save budget + the margin.
+ */
+export const REPAIR_OWNER_WINDOW_FLOOR_MS = 110_000;
+export function repairOwnerWindowMs(config: RepairApprovalConfig = REPAIR_APPROVAL_CONFIG): number {
+  const o = config.ownership;
+  return Math.max(REPAIR_OWNER_WINDOW_FLOOR_MS, o.maxSaveDurationMs + o.marginMs, config.saveDeadline.budgetMs + o.marginMs);
+}
 
 /** Stable refusal marker for the disabled endpoints. */
 export const REPAIR_APPROVAL_DISABLED = "iaos-repair-approval-disabled" as const;

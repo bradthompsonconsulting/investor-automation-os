@@ -185,8 +185,10 @@ check('Seller Call points no-conversation calls to this contact\'s call log', co
 // so the Seller Call copy must not contrast itself with it.
 check('Seller Call Follow-Up consequence makes no stale claim about the contact-page Follow Up',
   copy.SELLER_CALL_FOLLOW_UP_CONSEQUENCE, 'Schedules your callback only. No stage change and no seller messages.');
-check('Seller Call points no-conversation results to this contact\'s page',
-  /<Link data-testid="call-outcome-dial-result-pointer" to=\{`\/contacts\/\$\{contactId\}`\}/.test(sellerCallCode) && /\{DIAL_RESULT_POINTER\}/.test(sellerCallCode), true);
+// Seller Workspace Part 4 (plan v3 Finish Call): the call log is on Seller Call itself, so the pointer goes to it in place.
+check('Seller Call points no-conversation results to the call log on the same page (Finish Call)',
+  /data-testid="call-outcome-dial-result-pointer" onClick=\{\(\) => \{ focusTestId\("call-log"\); \}\}/.test(sellerCallCode) && /\{FINISH_CALL_LOG_POINTER\}/.test(sellerCallCode)
+  && copy.FINISH_CALL_LOG_POINTER === 'No conversation (no answer or voicemail)? Log the call above. It records the call only.', true);
 check('Seller Call Follow-Up and Pass show their consequence before the confirm button',
   sellerCallCode.indexOf('data-testid="call-outcome-follow-up-consequence"') !== -1
   && sellerCallCode.indexOf('data-testid="call-outcome-follow-up-consequence"') < sellerCallCode.indexOf('data-testid="call-outcome-follow-up-confirm"')
@@ -232,7 +234,8 @@ check('Pass consequence text comes from that status',
 check('Confirm Pass is disabled until this contact\'s callback status is known',
   /data-testid="call-outcome-pass-confirm"\s*onClick=\{\(\) => void handleRecordOutcome\("pass"\)\}\s*disabled=\{recordingOutcome !== null \|\| passReasonInput\.trim\(\) === "" \|\| !passCallbackKnown\}/.test(sellerCallCode), true);
 {
-  const handler = (sellerCallCode.match(/async function handleRecordOutcome\(kind: CallOutcomeKind\) \{[\s\S]*?\n  \}\n/) || [''])[0];
+  /* B15-30 / INV-140: the handler gained an optional Follow-Up time (Research & Callback); the checks below are unchanged. */
+  const handler = (sellerCallCode.match(/async function handleRecordOutcome\(kind: CallOutcomeKind(?:, opts: \{ followUpAt\?: string(?:; reason\?: string)? \} = \{\})?\) \{[\s\S]*?\n  \}\n/) || [''])[0];
   const gate = handler.indexOf('if (kind === "pass" && !passCallbackKnown) {');
   const firstWrite = Math.min(...['ghl.', 'runConfirmAcceptWrites(', 'scheduleCallbackGated(', 'attemptRecordOutcome('].map((s) => { const i = handler.indexOf(s); return i === -1 ? Infinity : i; }));
   check('handleRecordOutcome refuses a Pass before any validation or write while the status is unknown',
@@ -285,7 +288,7 @@ check('webhook still accepts exactly the six dispositions (Do Not Call refused)'
     /<DncControl[\s\S]*?detail=\{detail && detail\.id === id \? detail : null\}\s*\/>/.test(contactPageCode), true);
   check('Dashboard keeps a Call-suppressed contact out of every calling list',
     /const doNotCallIds = useMemo\(\s*\(\) => new Set\(\(contacts \?\? \[\]\)\.filter\(\(c\) => isCallSuppressed\(c\.dndSettings\)\)/.test(dashboardCode)
-    && /!!x\.cb && !doNotCallIds\.has\(x\.contact\.id\)/.test(dashboardCode) && /!!c && !doNotCallIds\.has\(c\.id\)/.test(dashboardCode)
+    && /doNotCall: doNotCallIds,/.test(dashboardCode) /* B15-30 / INV-140: callbacks now come from lib/deal-callbacks.ts, which skips do-not-call contacts (test-b15-30-deal-callbacks.cjs) */ && /!!c && !doNotCallIds\.has\(c\.id\)/.test(dashboardCode)
     && /!followUpContactIds\.has\(c\.id\) && !doNotCallIds\.has\(c\.id\)/.test(dashboardCode) && /if \(doNotCallIds\.has\(c\.id\)\) out\.add\(c\.id\);/.test(dashboardCode), true);
 }
 

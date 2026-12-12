@@ -259,10 +259,24 @@ async function main() {
     }
     check('F1/F2/F3/F5 export x state enumeration: only absent/IDLE/COMPLETED->ADMITTED and ADMITTED->HELD_RECOVERY ever occur', illegal.length === 0, illegal);
     check('F8 no export writes COMPLETED from any state in the enumeration', completedWrites.length === 0, completedWrites);
-    // Completion contract r1-r4: the accepted nine plus the contract's completion operations (closeVerified is
-    // the only COMPLETED-producing path; it is exercised in test-repair-completion.cjs). No generic write/set/fence-any.
-    check('F8 exported surface: the accepted nine + the completion-contract operations only; no generic write/set/fence-any', Object.keys(M).filter((k) => typeof M[k] === 'function').sort().join(',') === ['authorityKey', 'canonicalJson', 'classifyUncertainOpen', 'createAuthorityClient', 'fenceUncertainOpen', 'labelHeldRecovery', 'openAdmission', 'parseAuthorityText', 'readAuthority',
-      'abandonUndispatched', 'closeVerified', 'createFakeTargetTransport', 'createProductionTargetTransport', 'dispatchFields', 'dispatchNote', 'readRepairApproval', 'verifyRepairTarget'].sort().join(','), Object.keys(M));
+    // THIS CHECK PINS THE EXPORTED FUNCTION NAMES ONLY. The enumeration above calls six operations on five fixture
+    // states (no NOTED, no VERIFY_PENDING) and does not call recordNote, concludeOwner or reverifyPending, so it proves
+    // nothing about their transitions (Bones REVISE on ef7d230). COMPLETED is produced by closeVerified (the save, after
+    // exact readback) AND by reverifyPending ("Check again", after exact binding); both are proven in
+    // test-repair-completion.cjs and test-repair-approval-integration.cjs (R3-B2, R3-C2, R3-D1, R3-F, R3-P).
+    // Completion contract r1-r4: the accepted nine plus the contract's completion operations. No generic write/set/fence-any.
+    // R3 (Bones R3 ACCEPT 2026-11-22; B15-05 F8 reconciliation): exactly THREE more, each a named R3 operation with one
+    // production caller and a bounded scope -- recordNote (repair-approval-save: ADMITTED -> NOTED for the caller's own
+    // admission only, before the fields are sent), concludeOwner (repair-approval-save: the same admission's NOTED ->
+    // VERIFY_PENDING / HELD_RECOVERY only) and reverifyPending (repair-approval-recheck, "Check again": NO GHL write of any
+    // kind; one read of the deal and of the recorded note; its only writes are conditional writes of the local authority
+    // record -- an expired NOTED owner handed off to VERIFY_PENDING (then verified in the same call), VERIFY_PENDING to
+    // COMPLETED only after exact binding, or VERIFY_PENDING to HELD_RECOVERY on contradicting evidence with fields
+    // definite). The helpers
+    // ownerUntilMs and priorDigest are module-private. Any other exported function still fails here.
+    check('F8 exported surface: the accepted nine + the completion-contract operations + the three R3 operations only; no generic write/set/fence-any', Object.keys(M).filter((k) => typeof M[k] === 'function').sort().join(',') === ['authorityKey', 'canonicalJson', 'classifyUncertainOpen', 'createAuthorityClient', 'fenceUncertainOpen', 'labelHeldRecovery', 'openAdmission', 'parseAuthorityText', 'readAuthority',
+      'abandonUndispatched', 'closeVerified', 'createFakeTargetTransport', 'createProductionTargetTransport', 'dispatchFields', 'dispatchNote', 'readRepairApproval', 'verifyRepairTarget',
+      'concludeOwner', 'recordNote', 'reverifyPending'].sort().join(','), Object.keys(M));
     { fake.reset(); const s = scope(); seed(s, ADMITTED('x')); const r = await M.openAdmission(client, s, INTENT); check('F3 openAdmission from ADMITTED refused before any write', r.kind === 'refused' && r.reason === 'scope_blocked' && fake.blobPuts() === 0, r); }
     { fake.reset(); const s = scope(); seed(s, HELD('x')); const r = await M.openAdmission(client, s, INTENT); check('F3 openAdmission from HELD_RECOVERY refused before any write', r.kind === 'refused' && fake.blobPuts() === 0, r); }
     { fake.reset(); const s = scope(); seed(s, ADMITTED('x')); const r = await M.labelHeldRecovery(client, s, 'x'); check('F5 labelHeldRecovery ADMITTED(x) -> HELD_RECOVERY(x) with If-Match', r.kind === 'labelled' && stateOf(s) === 'HELD_RECOVERY' && JSON.parse(stored(s).text).op.opId === 'x' && fake.log.filter((e) => e.stage === 'blob' && e.method === 'PUT')[0].ifMatch !== null, r); }

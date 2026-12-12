@@ -210,7 +210,7 @@ export function buildDealBarCells(input: DealBarInput): DealBarCell[] {
   return [
     withNote(factCell("arv", "ARV", input.arv, "Not yet established"), arvNote),
     withNote(factCell("repairs", "Repairs", input.repairs, "Not yet established"), repairsNote),
-    factCell("seller_position", "Seller Position", input.sellerPosition, SELLER_POSITION_WAITING),
+    factCell("seller_position", "Seller price", input.sellerPosition, SELLER_POSITION_WAITING),
     (() => {
       const cell = factCell("current_offer", "Current Offer", input.currentOffer, CURRENT_OFFER_WAITING);
       return cell.value.kind === "value"
@@ -225,5 +225,5 @@ export function buildDealBarCells(input: DealBarInput): DealBarCell[] {
 
 /** The exact seven labels, in order -- asserted by the deterministic harness. */
 export const DEAL_BAR_LABELS: readonly string[] = [
-  "ARV", "Repairs", "Seller Position", "Current Offer", "Target", "Max", "Spread",
+  "ARV", "Repairs", "Seller price", "Current Offer", "Target", "Max", "Spread",
 ];

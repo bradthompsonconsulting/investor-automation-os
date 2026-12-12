@@ -20,9 +20,16 @@ export async function writeCommand(operation: string, targetId: string, args: un
   if (operation.startsWith("opportunity.") && outcome?.outcome === "indeterminate") return new Response(JSON.stringify(outcome), { status: 202, headers: { "Content-Type": "application/json" } });
   return response;
 }
+/** INV-104: the server refused BEFORE sending anything (`outcome: "not_sent"`); `code` says why when it names it. */
+export class WriteRefusedError extends Error {
+  constructor(message: string, readonly code: string | null, readonly reasons: string[]) { super(message); }
+}
 export async function confirmedCommand(operation: string, targetId: string, args: unknown, explicitRequestId?: string): Promise<any> {
   const response = await writeCommand(operation, targetId, args, explicitRequestId);
   const result = await response.json();
-  if (!response.ok || result.confirmed === false) throw new Error(result.error ?? "Write was not confirmed. Refresh to inspect the saved fields before retrying.");
+  const message = result.error ?? "Write was not confirmed. Refresh to inspect the saved fields before retrying.";
+  // INV-104: a definite pre-send refusal keeps the server's code and reasons (same message, still an Error).
+  if (!response.ok && result?.outcome === "not_sent") throw new WriteRefusedError(message, typeof result.code === "string" ? result.code : null, Array.isArray(result.reasons) ? result.reasons.filter((r: unknown) => typeof r === "string") : []);
+  if (!response.ok || result.confirmed === false) throw new Error(message);
   return result;
 }

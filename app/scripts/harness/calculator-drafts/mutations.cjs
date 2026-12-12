@@ -30,6 +30,14 @@ const MODEL_MUTATIONS = {
   'no-persist': [['storage.setItem(k, text); return storage.getItem(k) === text;', 'return true;']],
   /* a failing save is reported as kept */
   'save-unchecked': [['storage.setItem(k, text); return storage.getItem(k) === text; } catch { return false; }', 'storage.setItem(k, text); } catch { /* failure ignored */ } return true;']],
+  /* Seller Workspace Part 3: the private Considering Offer is kept and restored like any other figure */
+  'private-kept': [
+    ['  if (isPrivate(field)) throw new Error(`a private field is never kept in a draft: ${field}`);', ''],
+    ['  if (Object.keys(fields).some(isPrivate)) return { ok: true, draft: withoutPrivate(d as Draft), scrubbed: true };', ''],
+    ['      const kept = withoutPrivate(draft);', '      const kept = draft;'],
+  ],
+  /* Bones REVISE on 4595e11: an older draft's private-figure cleanup is reported erased without checking storage */
+  'scrub-unverified': [['privateFigure: erased ? "erased" : "retained" };', 'privateFigure: "erased" };']],
   /* a failing removal is reported as done */
   'remove-silent': [['storage.removeItem(k); return storage.getItem(k) === null; } catch { return false; }', 'storage.removeItem(k); } catch { /* failure ignored */ } return true;']],
   /* an unparsable contact seed is read as "nothing recorded" */

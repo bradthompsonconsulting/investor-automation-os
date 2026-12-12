@@ -106,6 +106,7 @@ const auth = require('../netlify/functions/lib/app-write-auth.ts');
 const readAuth = require('../netlify/functions/lib/app-read-auth.ts');
 const { getConfig } = require('../shared/ghl-config.ts');
 const config = getConfig('test');
+const INV104 = require('./lib/inv104-readiness-fixture.cjs');
 const barrierLib = require('../netlify/functions/lib/current-offer-barrier.ts');
 const OFFER_FIELD = config.opportunityFacts.currentOffer;
 
@@ -113,6 +114,7 @@ const OFFER_FIELD = config.opportunityFacts.currentOffer;
 const contact = { id: 'fixture-contact', locationId: config.locationId, customFields: [], tags: [], phone: '+15555550101' };
 const opportunity = { id: 'fixture-opportunity', contactId: contact.id, locationId: config.locationId, customFields: [] };
 let notes = [];
+let inv104Seed = [];   // INV-104: the deal's readiness decision, seen by the server's fresh notes read only
 let ghlWrites = [];                 // { method, pathname, body }
 let holds = [];                     // { match, release, hit }
 let loseNext = [];                  // predicates: apply the write, then throw (lost response)
@@ -130,6 +132,7 @@ global.fetch = async (url, init = {}) => {
   if (h) { h.used = true; h.hit(req); await h.released; }
   if (h && h.failBefore) throw new Error('fixture: GHL unreachable');
   const lose = loseNext.findIndex((f) => f(req));
+  if (pathname === `/locations/${config.locationId}/customValues`) return reply(INV104.policyReply([]));   // INV-104: the policy read
   if (pathname === `/contacts/${contact.id}/notes`) {
     if (method === 'POST') {
       ghlWrites.push(req);
@@ -137,7 +140,7 @@ global.fetch = async (url, init = {}) => {
       if (lose >= 0) { loseNext.splice(lose, 1); throw new Error('fixture: response lost'); }
       return reply({ note });
     }
-    return reply({ notes });
+    return reply({ notes: [...inv104Seed, ...notes] });
   }
   const object = pathname === `/contacts/${contact.id}` ? contact : pathname === `/opportunities/${opportunity.id}` ? opportunity : null;
   if (!object) throw new Error('Unexpected mocked request: ' + pathname);
@@ -185,6 +188,9 @@ async function check(name, fn) {
 function fresh() {
   receipts.clear(); etags.clear(); failNext = []; staleNext = []; holds = []; loseNext = []; ghlWrites = []; notes = [];
   opportunity.customFields = []; contact.customFields = [];
+  /* INV-104: the server derives readiness before recording an agreement; this synthetic deal carries a CURRENT
+     override (snapshot = its own live evidence), as an operator would record before Confirm Accept. */
+  inv104Seed = [{ id: 'inv104-override', body: INV104.liveDecisionNote({ config, opportunity, contact, notes: [] }) }];   // served by GET, never counted
 }
 
 (async () => {

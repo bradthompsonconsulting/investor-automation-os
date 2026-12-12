@@ -76,7 +76,7 @@ const MUTATIONS = {
   duplicate: [[SAVE, '  if (r.status === "confirmed" && r.signature === p.signature) return { ...p, action: "done", text: "Saved (confirmed)." };\n', ''],
     [SAVE, '        if (prev && prev.status === "confirmed" && prev.signature === p.signature) continue;\n', '']],
   // The property address is written.
-  addresswritten: [[SAVE, 'items.push(item("address", "not_saved", "Not saved: not enabled. The address stays in the conversation note only."));', 'items.push(item("address", "write", "Address", "addr", { kind: "note", body: (at) => `Property address: ${answer(d, "address", "street")} (${at})` }));']],
+  addresswritten: [[SAVE, 'items.push(item("address", "not_saved", "Not saved: not enabled. This stays in the conversation note only. If the property address is wrong, it still needs updating."));', 'items.push(item("address", "write", "Address", "addr", { kind: "note", body: (at) => `Property address: ${answer(d, "address", "street")} (${at})` }));']],
   // The note leaves General notes empty.
   nogeneral: [[NOTE, 'lines.push(HEADING_PREFIX + GENERAL_HEADING, `${GENERAL_LABEL}: ${encode(general.value)}`);', 'lines.push(HEADING_PREFIX + GENERAL_HEADING, `${GENERAL_LABEL}: ""`);']],
   // With Save enabled, Transaction assumptions still autosaves on blur.
@@ -84,7 +84,7 @@ const MUTATIONS = {
   // With Save disabled, Transaction assumptions stops autosaving.
   autosaveoff: [[PAGE, '    if (!t || saveEnabled) return; // slice C: with Save enabled this section joins the Save plan and never writes on its own', '    if (!t || true) return;']],
   // No leave warning.
-  noleaveguard: [[COMP, '  const leaveGuarded = !!savePlan && (savePlan.unsaved || !!save?.coordinator.busy());', '  const leaveGuarded = false;']],
+  noleaveguard: [[COMP, '  const leaveGuarded = !!savePlan && (leaveLosesWork(savePlan) || !!save?.coordinator.busy());', '  const leaveGuarded = false;']],
   // Bones C1: an empty Check again is treated as "not sent" again (the old not-found -> resend behaviour).
   emptyreadresend: [[SAVE, '{ status: "uncertain", signature, sent, requestId, message: "Not found on the record yet.', '{ status: "refused", signature, sent, requestId, message: "Not found on the record yet.']],
   // Bones C1: the original request's late answer is dropped (the item could only stay uncertain forever).
@@ -210,6 +210,9 @@ async function main() {
   const tid = (page, id) => page.getByTestId(id);
   const press = async (page, id) => { try { await page.getByTestId(id).click({ timeout: 4000 }); return true; } catch { return false; } };
   const fill = async (page, id, v) => { try { await page.getByTestId(id).fill(v, { timeout: 4000 }); return true; } catch { return false; } };
+  /* Captain walkthrough 2026-11-30: the Seller Position (counter) is entered on Offer Strategy -- the same draft, save
+     path and status line (in Negotiation) as the removed Negotiation box; the price only at Price expectations. */
+  const fillCounter = async (page, v) => { await press(page, 'sc-activity-offer'); return fill(page, 'os-counter', v); };
   const itemAttr = (page, id, attr) => page.getByTestId(`sc-save-item-${id}`).getAttribute(attr, { timeout: 500 }).catch(() => null);
   const planIds = (page) => page.locator('[data-testid="sc-save-plan"] > li').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid').replace('sc-save-item-', '')));
   const beforeUnloadBlocked = (page) => page.evaluate(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; });
@@ -218,8 +221,8 @@ async function main() {
   /** The call answers every flag-on run types. */
   async function typeCall(page, { address = false } = {}) {
     await press(page, 'sc-nav-opening'); await fill(page, 'sc-field-opening-response', 'Open to talking');
-    await press(page, 'sc-nav-occupancy'); await page.getByTestId('sc-field-occupancy-occupancy').selectOption('Tenant Occupied').catch(() => {});
-    await press(page, 'sc-nav-timing'); await fill(page, 'sc-field-timing-timing', 'Close by March 1');
+    await press(page, 'sc-nav-goal'); await page.getByTestId('sc-field-occupancy-occupancy').selectOption('Tenant Occupied').catch(() => {});
+    /* Captain 2026-11-25 (third walkthrough): Preferred timing is ASAP / Flexible; ASAP with the preferred closing date 2027-03-01 stands in for the old typed 'Close by March 1' (both differ from the record). */ await press(page, 'sc-field-timing-timing-asap'); await fill(page, 'sc-field-timing-timing-date', '2027-03-01');
     await press(page, 'sc-nav-price'); await fill(page, 'sc-field-price-amount', '410000');
     await press(page, 'sc-nav-asis'); await press(page, 'sc-dont-know');
     if (address) {
@@ -233,8 +236,8 @@ async function main() {
   fx.reset();
   {
     const { context, page, writes, dialogs, setDialogPolicy } = await open({ session: true }); // signed in: any attempted write would be visible
-    for (let i = 0; i < 9; i++) await press(page, 'sc-next');
-    for (let i = 0; i < 9; i++) await press(page, 'sc-prev');
+    for (let i = 0; i < 8; i++) await press(page, 'sc-next');   // 2026-11-25: eight steps after the Opening, then Property Condition (the prefilled confirmed Address and the recorded Price advance with nothing to save)
+    for (let i = 0; i < 8; i++) await press(page, 'sc-prev');
     check('OFF: slice A navigation (Next through every question and back) writes nothing', writes.length === 0, writes);
     check('LEAVE: with nothing typed, no prompt on reload (beforeunload not blocked)', !(await beforeUnloadBlocked(page)));
     await typeCall(page, { address: true });
@@ -249,12 +252,12 @@ async function main() {
     check('OFF: each changed item says "Would save" (what WOULD be written)', would.every(Boolean), would);
     check('OFF: address and reason are "Not saved: not enabled"', (await tid(page, 'sc-save-text-address').textContent()).startsWith('Not saved: not enabled') && (await tid(page, 'sc-save-text-reason').textContent()).startsWith('Not saved: not enabled'));
     const timingText = await tid(page, 'sc-save-text-timing').textContent();
-    check('OFF: timing would write closing/possession and carry structure and title unchanged', timingText.includes('closing/possession → "Close by March 1"') && timingText.includes('structure "Assignment of contract" (unchanged)') && timingText.includes('title None (recorded) (unchanged)'), timingText);
+    check('OFF: timing would write closing/possession and carry structure and title unchanged', timingText.includes('closing/possession → "ASAP; preferred closing date: 2027-03-01"') && timingText.includes('structure "Assignment of contract" (unchanged)') && timingText.includes('title None (recorded) (unchanged)'), timingText);
     check('OFF: price would write $410,000 as the Seller price position', (await tid(page, 'sc-save-text-price').textContent()).includes('$410,000'));
     const preview = await tid(page, 'sc-save-note-preview').textContent();
     const pv = N.parseSellerConversationNote(preview);
     check('OFF: the note text is a valid v1 conversation note for this deal', !!pv && pv.opportunityId === fx.OPP && pv.opening === 'cold', preview.slice(0, 200));
-    check('OFF: the note text carries every answer typed and the General notes', !!pv && pv.general === 'Seller prefers mornings. Dog on site.' && pv.questions.find((q) => q.id === 'timing').answers.timing === 'Close by March 1'
+    check('OFF: the note text carries every answer typed and the General notes', !!pv && pv.general === 'Seller prefers mornings. Dog on site.' && pv.questions.find((q) => q.id === 'timing').answers.timing === 'ASAP; preferred closing date: 2027-03-01'
       && pv.questions.find((q) => q.id === 'address').answers.street === '1 Main St' && pv.questions.find((q) => q.id === 'asis').dontKnow === true && pv.questions.find((q) => q.id === 'occupancy').answers.occupancy === 'Tenant Occupied');
     /* F2 (Spock 15-B walkthrough): switched off, Save must read as unavailable, not as a working blue button. */
     const off = await tid(page, 'sc-save').evaluate((b) => { const d = b.getAttribute('aria-describedby'); const cs = getComputedStyle(b);
@@ -294,7 +297,7 @@ async function main() {
     const ta = writes.length === 1 && writes[0].operation === 'note.create' ? R.parseTransactionAssumptionsNote(writes[0].args.body) : null;
     check('OFF-A: leaving the Transaction assumptions field still saves it on its own (one v2 note)', !!ta && ta.version === 2 && ta.closingPossession.value === 'Close in 45 days', writes.map((w) => w.operation));
     check('OFF-A: the section reports Saved as before', (await tid(page, 'transaction-assumptions-save-status').getAttribute('data-state')) === 'saved');
-    await fill(page, 'negotiation-seller-position-input', '390000');
+    await fillCounter(page, '390000');
     check('OFF-A: "Save changes" still appears for an unsaved section', (await tid(page, 'seller-call-save-changes').count()) === 1);
     check('LEAVE: section-only edits with the flag off do not trigger the conversation warning (sections autosave)', !(await beforeUnloadBlocked(page)) && dialogs.length === 0);
     await context.close();
@@ -309,8 +312,8 @@ async function main() {
     await fill(page, 'transaction-title-input', 'Lien question');
     await tid(page, 'transaction-title-input').press('Enter');
     await tid(page, 'transaction-title-input').press('Tab');
-    await fill(page, 'negotiation-seller-position-input', '390000');
-    await tid(page, 'negotiation-seller-position-input').press('Tab');
+    await fillCounter(page, '390000');
+    await tid(page, 'os-counter').press('Tab');
     await page.waitForTimeout(800);
     check('ON: the sections do not write on blur, Enter or None (they join the Save plan)', writes.length === 0, writes.map((w) => w.operation));
     check('ON: no "Save changes" fallback; the sections say they save with the call',
@@ -318,6 +321,8 @@ async function main() {
       && (await tid(page, 'negotiation-seller-position-save-status').textContent()).includes('saved with the call by Save at Summary'));
     check('LEAVE: unsaved section edits alone (flag on) block reload', await beforeUnloadBlocked(page));
     await typeCall(page);
+    // 2026-11-25 order: typeCall now ends on Price (a Confirm & Next card with its own note); read the note on a plain question.
+    await press(page, 'sc-nav-reason');
     check('ON: the card says drafts are saved only by Save at Summary', (await tid(page, 'sc-draft-note').textContent()).includes('saved only when you press Save at Summary'));
     await press(page, 'sc-nav-summary');
     const ids = await planIds(page);
@@ -337,7 +342,7 @@ async function main() {
     check('ON: the conversation note is for this deal and carries every answer and the General notes', !!conv && conv.opportunityId === fx.OPP && conv.general === 'Seller prefers mornings. Dog on site.'
       && conv.questions.find((q) => q.id === 'opening').answers.response === 'Open to talking' && conv.questions.find((q) => q.id === 'asis').dontKnow === true);
     const ta = R.parseTransactionAssumptionsNote(writes[1].args.body);
-    check('ON: Transaction assumptions v2 = closing from Timing, structure carried, the section\'s title edit', !!ta && ta.version === 2 && ta.opportunityId === fx.OPP && ta.closingPossession.value === 'Close by March 1'
+    check('ON: Transaction assumptions v2 = closing from Timing, structure carried, the section\'s title edit', !!ta && ta.version === 2 && ta.opportunityId === fx.OPP && ta.closingPossession.value === 'ASAP; preferred closing date: 2027-03-01'
       && ta.transactionStructure.value === 'Assignment of contract' && ta.titleComplications.value === 'Lien question');
     const price = R.parseSellerPricePositionNote(writes[2].args.body);
     const sp = SP.parseSellerPositionNote(writes[3].args.body);
@@ -346,9 +351,15 @@ async function main() {
     const results = [];
     for (const id of ['note', 'timing', 'price', 'sellerPosition', 'occupancy']) results.push(await itemAttr(page, id, 'data-result'));
     check('ON: every item reports Confirmed', results.every((r) => r === 'confirmed'), results);
-    check('ON: the sections now show the saved values as saved', (await tid(page, 'transaction-closing-input').inputValue()) === 'Close by March 1'
+    check('ON: the sections now show the saved values as saved', (await tid(page, 'transaction-closing-input').inputValue()) === 'ASAP; preferred closing date: 2027-03-01'
       && (await tid(page, 'transaction-assumptions-save-status').getAttribute('data-state')) !== 'unsaved' && (await tid(page, 'negotiation-seller-position-save-status').getAttribute('data-state')) !== 'unsaved'
-      && (await tid(page, 'seller-price-position-input').inputValue()) === '410000');
+      /* Captain 2026-11-30: one confirmed Seller price -- the latest saved entry (the $390,000 counter, written after the
+         $410,000 price), with $410,000 kept as history; the counter box shows it. */
+      && /\$390,000/.test(await tid(page, 'seller-price-position-status').textContent()) && /\$410,000/.test((await tid(page, 'seller-price-position-history').textContent().catch(() => '')) || '')
+      && (await tid(page, 'os-counter').inputValue()) === '390000',
+      { closing: await tid(page, 'transaction-closing-input').inputValue(), taState: await tid(page, 'transaction-assumptions-save-status').getAttribute('data-state'),
+        spState: await tid(page, 'negotiation-seller-position-save-status').getAttribute('data-state'), sp: await tid(page, 'os-counter').inputValue(),
+        card: await tid(page, 'seller-price-position-status').textContent(), history: await tid(page, 'seller-price-position-history').textContent().catch(() => null) });
     check('ON: the drafts are still on screen (Save never erases what was typed)', (await tid(page, 'sc-call-notes').inputValue()) === 'Seller prefers mornings. Dog on site.');
     check('LEAVE: once everything is saved there is no prompt', !(await beforeUnloadBlocked(page)));
     await press(page, 'sc-save');
@@ -393,8 +404,8 @@ async function main() {
     check('MIX: the network failure and the unreadable answer are uncertain, never "saved"', /Uncertain: Network error/.test(await tid(page, 'sc-save-result-price').textContent().catch(() => '')) && /could not be read/.test(await tid(page, 'sc-save-result-occupancy').textContent().catch(() => '')));
     check('MIX: an uncertain item offers Check again', (await tid(page, 'sc-save-check-price').count()) === 1 && (await tid(page, 'sc-save-check-occupancy').count()) === 1);
     check('MIX: address and reason were never sent even with Save enabled', writes.length === 4 && !writes.some((w) => w.args && typeof w.args.body === 'string' && w.args.body.includes('1 Main St') && !w.args.body.startsWith('IAOS SELLER CONVERSATION')));
-    await press(page, 'sc-nav-timing');
-    const kept = (await tid(page, 'sc-field-timing-timing').inputValue()) === 'Close by March 1';
+    await press(page, 'sc-nav-goal');   // Plan v3 Part 1: timing is asked inside "goal"
+    const kept = (await tid(page, 'sc-field-timing-timing').getAttribute('data-value')) === 'ASAP; preferred closing date: 2027-03-01';   // the radio group carries its stored value
     await press(page, 'sc-nav-price');
     check('MIX: drafts are kept after the failure and the uncertain results', kept && (await tid(page, 'sc-field-price-amount').inputValue()) === '410000' && (await tid(page, 'sc-call-notes').inputValue()) === 'Seller prefers mornings. Dog on site.');
     check('LEAVE: the warning stays while items are refused or uncertain', await beforeUnloadBlocked(page));
@@ -481,13 +492,17 @@ async function main() {
     check('LATE (C3): the late Timing confirmation keeps the newer closing/possession edit exactly as typed', (await tid(page, 'transaction-closing-input').inputValue()) === 'Close by April 15', await tid(page, 'transaction-closing-input').inputValue());
     check('LATE (C3): Timing reads Confirmed and the newer edit reads as unsaved against it', (await itemAttr(page, 'timing', 'data-result')) === 'confirmed' && (await tid(page, 'transaction-assumptions-save-status').getAttribute('data-state')) === 'unsaved',
       { r: await itemAttr(page, 'timing', 'data-result'), s: await tid(page, 'transaction-assumptions-save-status').getAttribute('data-state') });
-    const priceFilled = await fill(page, 'seller-price-position-input', '433000');
+    /* Captain 2026-11-30: the newer price edit is typed where the price is entered -- the Price expectations question. */
+    await press(page, 'sc-nav-price');
+    const priceFilled = await fill(page, 'sc-field-price-amount', '433000');
     await page.waitForTimeout(200);
-    const priceBefore = { filled: priceFilled, value: await tid(page, 'seller-price-position-input').inputValue().catch(() => null), writes: writes.length, result: await itemAttr(page, 'price', 'data-result') };
+    const priceBefore = { filled: priceFilled, value: await tid(page, 'sc-field-price-amount').inputValue().catch(() => null), writes: writes.length, result: await itemAttr(page, 'price', 'data-result') };
     release[3]();
     for (let i = 0; i < 60 && writes.length < 4; i++) await page.waitForTimeout(100);
     await waitIdle(page); await page.waitForTimeout(400);
-    check('LATE (C3): the late price confirmation keeps the newer price edit exactly as typed', (await tid(page, 'seller-price-position-input').inputValue()) === '433000' && (await itemAttr(page, 'price', 'data-result')) === 'confirmed', { after: await tid(page, 'seller-price-position-input').inputValue(), priceBefore });
+    const priceAfter = await tid(page, 'sc-field-price-amount').inputValue();
+    await press(page, 'sc-nav-summary');   // the plan's per-item results are on Summary
+    check('LATE (C3): the late price confirmation keeps the newer price edit exactly as typed', priceAfter === '433000' && (await itemAttr(page, 'price', 'data-result')) === 'confirmed', { after: priceAfter, priceBefore, result: await itemAttr(page, 'price', 'data-result') });
     check('LATE: each item was sent once (note, timing, price, occupancy) and nothing was re-sent', JSON.stringify(writes.map((w) => w.operation)) === JSON.stringify(['note.create', 'note.create', 'note.create', 'contact.occupancy']), writes.map((w) => w.operation));
     await context.close();
   }
@@ -519,7 +534,7 @@ async function main() {
     let release; const gate = new Promise((r) => { release = r; });
     const { context, page, writes } = await open({ enabled: true, respond: async (w, n) => { if (n === 1) await gate; return land(w); } });
     await press(page, 'sc-nav-opening'); await fill(page, 'sc-field-opening-response', 'Open to talking');
-    await press(page, 'sc-nav-occupancy'); await page.getByTestId('sc-field-occupancy-occupancy').selectOption('Vacant').catch(() => {});
+    await press(page, 'sc-nav-goal'); await page.getByTestId('sc-field-occupancy-occupancy').selectOption('Vacant').catch(() => {});
     await press(page, 'sc-nav-summary');
     await tid(page, 'sc-save').dblclick({ timeout: 4000 }).catch(() => {});
     await page.evaluate(() => { const b = document.querySelector('[data-testid="sc-save"]'); if (b) b.click(); });

@@ -28,6 +28,23 @@ export const KEY_PREFIX = "iaos-calculator-draft:v1:";
 /** The calculator's figures and modes. repairItems is the itemized answers + Miscellaneous, as JSON text. */
 export const FIELDS = ["arv", "repairsQuick", "testPrice", "assignmentMode", "manualAmount", "repairsMode", "repairItems"] as const;
 export type DraftField = (typeof FIELDS)[number];
+/**
+ * Seller Workspace Part 3 (Jess GO 2026-11-30): the Considering Offer (`testPrice`) is private to the open calculator.
+ * It is never kept in a browser draft and never restored from one -- not even from an older draft that still holds it
+ * (that value is dropped on load and erased from storage). `testPrice` stays in FIELDS so such older drafts still
+ * parse and every other field in them is kept.
+ */
+export const PRIVATE_FIELDS: readonly DraftField[] = ["testPrice"];
+/** The fields a draft may keep: every field except the private ones. */
+export const KEPT_FIELDS: readonly DraftField[] = FIELDS.filter((f) => !PRIVATE_FIELDS.includes(f));
+const isPrivate = (f: string) => (PRIVATE_FIELDS as readonly string[]).includes(f);
+/** The draft without its private fields; null when nothing else is left. */
+export function withoutPrivate(draft: Draft | null): Draft | null {
+  if (!draft) return null;
+  const fields = { ...draft.fields };
+  for (const f of PRIVATE_FIELDS) delete fields[f];
+  return Object.keys(fields).length ? { ...draft, fields } : null;
+}
 
 export type ScratchIdentity = { kind: "scratch"; env: string; operator: string };
 export type DealIdentity = { kind: "deal"; env: string; operator: string; contactId: string; propertyId: string; opportunityId: string };
@@ -109,6 +126,7 @@ export function compare(base: GhlValue | undefined, current: GhlValue | undefine
 /** Records an edit. The base is taken once, when the field is first kept, and kept on later edits. */
 export function recordEdit(draft: Draft | null, id: DraftIdentity, field: DraftField, value: string, ghlNow: GhlNow, at: string): Draft {
   if (!(FIELDS as readonly string[]).includes(field)) throw new Error(`not a draft field: ${field}`);
+  if (isPrivate(field)) throw new Error(`a private field is never kept in a draft: ${field}`);
   draftKey(id);
   if (draft && !sameIdentity(draft.identity, id)) throw new DraftIdentityError("draft belongs to another record");
   const prev = draft ? draft.fields[field] : undefined;
@@ -161,8 +179,11 @@ export function withoutField(draft: Draft | null, field: DraftField): Draft | nu
   return Object.keys(fields).length ? { ...draft, fields } : null;
 }
 
-/** Parses a stored record for `id`. Anything unexpected is refused, never partly applied. */
-export function parseStored(raw: string | null, id: DraftIdentity): { ok: true; draft: Draft | null } | { ok: false; reason: string } {
+/**
+ * Parses a stored record for `id`. Anything unexpected is refused, never partly applied. A private field in an older
+ * record is dropped from the result (`scrubbed: true`); the record's other fields are kept.
+ */
+export function parseStored(raw: string | null, id: DraftIdentity): { ok: true; draft: Draft | null; scrubbed?: true } | { ok: false; reason: string } {
   if (raw == null) return { ok: true, draft: null };
   let d: unknown;
   try { d = JSON.parse(raw); } catch { return { ok: false, reason: "malformed" }; }
@@ -176,6 +197,7 @@ export function parseStored(raw: string | null, id: DraftIdentity): { ok: true; 
     }
   }
   if (fields.repairItems && parseRepairItems(fields.repairItems.value) === null) return { ok: false, reason: "malformed" };
+  if (Object.keys(fields).some(isPrivate)) return { ok: true, draft: withoutPrivate(d as Draft), scrubbed: true };
   return { ok: true, draft: d as Draft };
 }
 
@@ -200,7 +222,12 @@ export function serializeRepairItems(answers: Answers, misc: MiscAnswer): string
 export type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 export type DraftStore = {
   available: boolean;
-  load(id: DraftIdentity): { ok: true; draft: Draft | null } | { ok: false; reason: string };
+  /**
+   * `privateFigure` is set only when the stored record still held a private field (an older draft): "erased" once
+   * storage reads back without it, otherwise "retained" -- the write or removal threw, or was silently not applied.
+   * Either way the private value is never returned.
+   */
+  load(id: DraftIdentity): { ok: true; draft: Draft | null; privateFigure?: "erased" | "retained" } | { ok: false; reason: string };
   /** True only when the record reads back exactly. */
   save(draft: Draft): boolean;
   /** True only when nothing is left under the key. */
@@ -213,10 +240,30 @@ export function openStore(getStorage: () => StorageLike): DraftStore {
   try { storage = getStorage(); const probe = `${KEY_PREFIX}probe`; storage.setItem(probe, "1"); storage.removeItem(probe); } catch { storage = null; }
   return {
     available: storage !== null,
-    load(id) { if (!storage) return { ok: true, draft: null }; try { return parseStored(storage.getItem(draftKey(id)), id); } catch { return { ok: false, reason: "unreadable" }; } },
+    load(id) {
+      if (!storage) return { ok: true, draft: null };
+      let parsed: ReturnType<typeof parseStored>;
+      try { parsed = parseStored(storage.getItem(draftKey(id)), id); } catch { return { ok: false, reason: "unreadable" }; }
+      /* An older record still holding a private figure: erase it from storage now, keeping the other fields. Erased is
+         claimed only when storage reads back exactly the record without it (or nothing, when nothing else was kept);
+         a throw or a silently ignored write is "retained". The figure is never returned either way. */
+      if (parsed.ok && parsed.scrubbed) {
+        let erased = false;
+        try {
+          const k = draftKey(id);
+          if (parsed.draft) { const clean = JSON.stringify(parsed.draft); storage.setItem(k, clean); erased = storage.getItem(k) === clean; }
+          else { storage.removeItem(k); erased = storage.getItem(k) === null; }
+        } catch { erased = false; }
+        return { ok: true, draft: parsed.draft, privateFigure: erased ? "erased" : "retained" };
+      }
+      return parsed;
+    },
     save(draft) {
       if (!storage) return false;
-      try { const k = draftKey(draft.identity); const text = JSON.stringify(draft); storage.setItem(k, text); return storage.getItem(k) === text; } catch { return false; }
+      /* Defence in depth: a private field is never written, whatever the caller passes. */
+      const kept = withoutPrivate(draft);
+      if (!kept) { try { const k = draftKey(draft.identity); storage.removeItem(k); return storage.getItem(k) == null; } catch { return false; } }
+      try { const k = draftKey(kept.identity); const text = JSON.stringify(kept); storage.setItem(k, text); return storage.getItem(k) === text; } catch { return false; }
     },
     remove(id) {
       if (!storage) return true;   // nothing was ever kept, so nothing can come back

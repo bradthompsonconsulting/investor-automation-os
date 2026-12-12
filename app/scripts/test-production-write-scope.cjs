@@ -85,6 +85,7 @@ const load = (n) => require(path.join(APP, 'src', 'lib', n + '.ts'));
 
 const TEST = G.getConfig('test');
 const PRODUCTION = G.getConfig('production'); // the live module object the handlers read
+const INV104 = require('./lib/inv104-readiness-fixture.cjs');
 const PRODUCTION_ORIGINAL = JSON.parse(JSON.stringify(PRODUCTION));
 // B14-13 negotiation class: the value committed for Production.
 const NEGOTIATION_COMMITTED = G.PRODUCTION_SELLER_CALL_NEGOTIATION_ENABLED;
@@ -508,9 +509,12 @@ const otherTarget = (op) => (op.startsWith('opportunity.') ? OTHER_OPP : OTHER_C
     dealEconomics: { status: 'unavailable', maxSupportedOffer: null, targetStatus: null, targetValue: null, inputs: DEAL_INPUTS },
     transactionAssumptions: null, sellerPricePosition: null,
   };
-  const readinessNote = (kind, opportunityId) => readinessCarriers.formatReadinessHumanActionNote(kind === 'overridden'
-    ? { opportunityId, at: '2026-09-29T12:00:00.000Z', operator: null, kind, reason: 'INV-98 pinned synthetic walkthrough', snapshot: BLANK_SNAPSHOT }
-    : { opportunityId, at: '2026-09-29T12:00:00.000Z', operator: null, kind, reason: null, snapshot: BLANK_SNAPSHOT });
+  /* INV-104: the server now checks a readiness decision against the deal's live evidence. The body's snapshot is the
+     LIVE snapshot of a deal with no custom fields and no evidence notes (what these worlds hold), computed by the real
+     shared derivation -- so it is current in those worlds. BLANK_SNAPSHOT stays as the round-trip shape check. */
+  const readinessNote = (kind, opportunityId) => INV104.liveDecisionNote({ config: PRODUCTION, opportunity: { id: opportunityId, customFields: [] }, contact: { customFields: [] }, notes: [],
+    kind, reason: kind === 'overridden' ? 'INV-98 pinned synthetic walkthrough' : null, at: '2026-09-29T12:00:00.000Z' });
+  void BLANK_SNAPSHOT;
   const OVERRIDE_BODY = readinessNote('overridden', PIN_OPP);
   await check('real readiness note: the fixture snapshot round-trips (the body is a genuine ledger entry)', () => {
     const parsed = readinessCarriers.parseReadinessHumanActionNote(OVERRIDE_BODY);
@@ -614,11 +618,16 @@ const otherTarget = (op) => (op.startsWith('opportunity.') ? OTHER_OPP : OTHER_C
       }
       const n = p.match(/^\/contacts\/([^/]+)\/notes$/);
       if (n && n[1] === (opts.noteContact || PIN_CONTACT)) {
-        if (method === 'GET') return res(200, { notes: world.notes });
+        if (method === 'GET') return res(200, { notes: [...world.inv104Seed, ...world.notes] });
         if (method === 'POST') { const note = { id: `offline-note-${++noteSeq}`, body: JSON.parse(init.body).body }; world.notes.push(note); return res(200, { note }); }
       }
+      // INV-104: the server reads the underwriting policy before it records an agreement or a readiness decision.
+      if (p === `/locations/${PRODUCTION.locationId}/customValues` && method === 'GET') return res(200, INV104.policyReply([]));
       throw new Error('unexpected mocked request ' + method + ' ' + p);
     };
+    /* INV-104: opt-in -- the pinned synthetic deal carries a CURRENT readiness override (snapshot = its own live
+       records), as the Board #9 walkthrough recorded before its agreement. Served by GET, never counted in world.notes. */
+    world.inv104Seed = opts.inv104Override ? [{ id: 'inv104-override', body: INV104.liveDecisionNote({ config: PRODUCTION, opportunity: world.opportunity, contact: world.contacts[PIN_CONTACT], notes: [] }) }] : [];
     return world;
   }
   // requestId must satisfy ghl-write's identifier() rule; labels are sanitized, never widened.
@@ -862,7 +871,7 @@ const otherTarget = (op) => (op.startsWith('opportunity.') ? OTHER_OPP : OTHER_C
   // retry can create a second accept note.
   await check('Confirm Accept recovery: accept saved + lastCallAttempt fails -> reload shows Agreement Reached; a retry cannot duplicate the accept', async () => {
     const CURRENT_OFFER = PRODUCTION.opportunityFacts.currentOffer;
-    const opts = { oppFields: [{ id: CURRENT_OFFER, fieldValue: SNAPSHOT.currentOffer }] };
+    const opts = { oppFields: [{ id: CURRENT_OFFER, fieldValue: SNAPSHOT.currentOffer }], inv104Override: true };
     const world = makeGhlWorld(opts);
     const acceptAt = '2026-09-29T13:00:00.000Z';
     const acceptBody = outcome.formatOutcomeNote({ opportunityId: PIN_OPP, at: acceptAt, operator: 'brad', kind: 'accept', reason: null, followUpAt: null, snapshot: SNAPSHOT });
@@ -950,7 +959,7 @@ const otherTarget = (op) => (op.startsWith('opportunity.') ? OTHER_OPP : OTHER_C
     note: outcome.formatOutcomeNote({ opportunityId: PIN_OPP, at, operator: 'brad', kind: 'accept', reason: null, followUpAt: null, snapshot: SNAPSHOT }),
   });
   await check('Seller Call path (real handler): Current Offer + accept note land, lastCallAttempt fails -> "Acceptance recorded", Confirm Accept no longer offered; timestamp recovery reads, finds nothing, writes a fresh one', async () => {
-    const opts = {};
+    const opts = { inv104Override: true };
     const world = makeGhlWorld(opts);
     opts.putFails = undefined;
     // Only the CONTACT PUT fails; the opportunity PUT must succeed.
@@ -988,7 +997,7 @@ const otherTarget = (op) => (op.startsWith('opportunity.') ? OTHER_OPP : OTHER_C
     assert.ok(noLockHeld());
   });
   await check('Seller Call path (real handler): the timestamp write LANDED but its response was lost -> recovery reads it back and writes NOTHING', async () => {
-    const world = makeGhlWorld({ contactPutAppliedThenThrow: true });
+    const world = makeGhlWorld({ contactPutAppliedThenThrow: true, inv104Override: true });
     const at = '2026-09-29T15:00:00.000Z';
     const result = await pageAccept(world, 'page-lost', at);
     assert.equal(result.stage, 'timestamp_failed', JSON.stringify(result));
@@ -1000,7 +1009,7 @@ const otherTarget = (op) => (op.startsWith('opportunity.') ? OTHER_OPP : OTHER_C
     assert.ok(noLockHeld());
   });
   await check('Seller Call path (real handler): T0 fails; the T1 recovery write LANDS but loses its response -> T1 stays pending; the next recovery reads T1 in BOTH fields and makes zero requests', async () => {
-    const opts = {};
+    const opts = { inv104Override: true };
     const world = makeGhlWorld(opts);
     const origRoute = world.route;
     world.route = async (url, init) => {
@@ -1895,7 +1904,7 @@ const otherTarget = (op) => (op.startsWith('opportunity.') ? OTHER_OPP : OTHER_C
         assert.equal(res.statusCode, 409); assert.equal(body.outcome, 'not_sent'); assert.equal(puts(ev).length, 0);
       });
       await check('handler Accept: ENABLED, reserved offer + accept note + last touch on a real deal -> all 200, accepted price equals the confirmed Current Offer; reconcile clears; no stage or contract write', async () => {
-        const world = realWorld();
+        const world = realWorld({ inv104Override: true });   // INV-104: a current readiness override, as the operator records first
         await reserve(world, OTHER_OPP, 'accept', [{ step: 'offer', requestId: 'neg-acc-offer' }, { step: 'note', requestId: 'neg-acc-note' }, { step: 'touch', requestId: 'neg-acc-touch' }]);
         const o = await runWorld(world, fixedEvent('opportunity.currentOffer', OTHER_OPP, { value: SNAPSHOT.currentOffer }, 'neg-acc-offer'));
         assert.equal(o.res.statusCode, 200, o.res.body);

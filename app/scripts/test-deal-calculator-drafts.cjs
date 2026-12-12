@@ -151,22 +151,23 @@ async function main() {
     await settle();
     const edited = { arv: await txt('deal-calc-draft-arv'), test: await txt('deal-calc-draft-testPrice'), items: await txt('deal-calc-draft-repairItems'), mode: await txt('deal-calc-draft-repairsMode'),
       assign: await txt('deal-calc-draft-assignmentMode'), manual: await txt('deal-calc-draft-manualAmount'), status: await status() };
-    check('every kept figure and mode says Draft -- Not saved to GHL, and the status says it is kept as unlinked scratch work, never an approval',
-      ['arv', 'test', 'items', 'mode', 'assign', 'manual'].every((k) => edited[k] === 'Draft -- Not saved to GHL')
+    /* Seller Workspace Part 3 (Jess GO 2026-11-30): the Considering Offer is private -- never kept, so it carries no draft line. */
+    check('every kept figure and mode says Draft -- Not saved to GHL (the private Considering Offer is never kept), and the status says it is kept as unlinked scratch work, never an approval',
+      ['arv', 'items', 'mode', 'assign', 'manual'].every((k) => edited[k] === 'Draft -- Not saved to GHL') && edited.test === null
       && edited.status === 'Kept in this browser only, as unlinked scratch work. Not saved to GHL, and never an approval.', edited);
     const scratchState = async () => { await openMore(); return {
       arv: await val('deal-calc-arv-input'), test: await val('deal-calc-test-price-input'), itemized: (await T('deal-calc-repairs-mode-toggle').innerText()).includes('Quick number'),
       misc: [await val('deal-calc-repair-misc-description'), await val('deal-calc-repair-misc-amount')], roofUnknown: await T('deal-calc-repair-roof-unknown').count(),
       manual: await val('deal-calc-manual-amount-input'), bar: await barArv() }; };
-    const expectScratch = (s) => s.arv === '300000' && s.test === '150000' && s.itemized && s.misc[0] === 'Gutters' && s.misc[1] === '1,800' && s.roofUnknown === 0 && s.manual === '9000' && s.bar === '$300,000';
+    const expectScratch = (s) => s.arv === '300000' && s.test === '' && s.itemized && s.misc[0] === 'Gutters' && s.misc[1] === '1,800' && s.roofUnknown === 0 && s.manual === '9000' && s.bar === '$300,000';
     await page.goto('about:blank');
     await go();
     const afterNav = { ...(await scratchState()), note: await txt('deal-calc-draft-restored') };
-    check('leaving and returning restores every figure and mode (itemized rows, Miscellaneous, assignment), and the figures compute from them',
+    check('leaving and returning restores every kept figure and mode (itemized rows, Miscellaneous, assignment) with the Considering Offer blank, and the figures compute from them',
       expectScratch(afterNav) && afterNav.note === 'Restored the figures kept in this browser for unlinked scratch work.', afterNav);
     await page.reload(); await T('deal-calc-repairs-mode-toggle').waitFor(); await settle();
     const afterReload = await scratchState();
-    check('a reload restores the same figures and modes', expectScratch(afterReload), afterReload);
+    check('a reload restores the same figures and modes, Considering Offer blank', expectScratch(afterReload), afterReload);
 
     // ── a linked deal (one deal for the contact) ──
     await go('contactId=c-kay');
@@ -184,7 +185,7 @@ async function main() {
     const dealBack = { arv: await val('deal-calc-arv-input'), test: await val('deal-calc-test-price-input'), arvState: await txt('deal-calc-draft-arv'), rep: await val('deal-calc-repairs-quick-input') };
     check('the deal\'s draft survives reload, and the contact seed never overwrites a kept value',
       dealEdit.arv === 'Draft -- Not saved to GHL' && dealEdit.status === 'Kept in this browser only, for this deal. Not saved to GHL, and never an approval.'
-      && dealBack.arv === '305000' && dealBack.test === '200000' && dealBack.arvState === 'Draft -- Not saved to GHL' && dealBack.rep === '20000', { dealEdit, dealBack });
+      && dealBack.arv === '305000' && dealBack.test === '' && dealBack.arvState === 'Draft -- Not saved to GHL' && dealBack.rep === '20000', { dealEdit, dealBack });
 
     // ── a seed changed under a draft ──
     fixture.contacts['c-kay'].arv = '320000';
@@ -229,20 +230,20 @@ async function main() {
     await T('deal-calc-unlink').waitFor({ timeout: 15000 }); await settle();
     const relinked = { arv: await val('deal-calc-arv-input'), test: await val('deal-calc-test-price-input') };
     check('unlinking shows the scratch work again, and linking again shows the deal\'s own draft: neither leaks into the other',
-      expectScratch(unlinked) && relinked.arv === '305000' && relinked.test === '200000', { unlinked, relinked });
+      expectScratch(unlinked) && relinked.arv === '305000' && relinked.test === '', { unlinked, relinked });
 
     // ── several deals for one contact ──
     await go('contactId=c-two');
     const choose = { select: await T('deal-calc-deal-select').count(), status: await status() };
     await T('deal-calc-deal-select').selectOption('o-two-1'); await settle();
-    await T('deal-calc-test-price-input').fill('111000'); await settle();
+    await T('deal-calc-arv-input').fill('111000'); await settle();
     await T('deal-calc-deal-select').selectOption('o-two-2'); await settle();
-    const deal2 = { test: await val('deal-calc-test-price-input'), state: await txt('deal-calc-draft-testPrice'), status: await status() };
+    const deal2 = { arv: await val('deal-calc-arv-input'), state: await txt('deal-calc-draft-arv'), status: await status() };
     await T('deal-calc-deal-select').selectOption('o-two-1'); await settle();
-    const deal1 = await val('deal-calc-test-price-input');
+    const deal1 = await val('deal-calc-arv-input');
     check('a contact with several deals needs a choice first; each deal keeps its own draft, never another deal\'s figures',
       choose.select === 1 && choose.status === 'Choose a deal below to keep these figures. Until then they are not kept.'
-      && deal2.test === '' && deal2.state === null && deal1 === '111000', { choose, deal2, deal1 });
+      && deal2.arv !== '111000' && deal2.state !== 'Draft -- Not saved to GHL' && deal1 === '111000', { choose, deal2, deal1 });
 
     // ── nothing is kept without a deal ──
     await go('contactId=c-none');
@@ -298,7 +299,7 @@ async function main() {
     delayed.afterReload = { arv: await val('deal-calc-arv-input'), test: await val('deal-calc-test-price-input') };
     check('edits typed while a slow link is pending win over the delayed contact and deal reads (over the seed and the restored draft) and are kept for the deal',
       delayed.status === 'Linking the contact -- figures here are not kept until a deal is chosen.' && delayed.arv === '777' && delayed.test === '888' && delayed.rep === ''
-      && delayed.arvState === 'Draft -- Not saved to GHL' && delayed.testState === 'Draft -- Not saved to GHL' && delayed.afterReload.arv === '777' && delayed.afterReload.test === '888', delayed);
+      && delayed.arvState === 'Draft -- Not saved to GHL' && delayed.testState === null && delayed.afterReload.arv === '777' && delayed.afterReload.test === '', delayed);
     await go();
     check('edits typed while a link is pending are not kept in the unlinked scratch work', expectScratch(await scratchState()));
 

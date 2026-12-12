@@ -109,7 +109,7 @@ const UNAVAILABLE_ECONOMICS = computeBoard8Economics(computeUnderwriting(underwr
   check('exactly seven cells', cells.length, 7);
   check('cell keys in exact order', cells.map((c) => c.key), ['arv', 'repairs', 'seller_position', 'current_offer', 'target', 'max', 'spread']);
   check('cell labels in exact order', cells.map((c) => c.label), DEAL_BAR_LABELS.slice());
-  check('DEAL_BAR_LABELS matches the required sequence', DEAL_BAR_LABELS.slice(), ['ARV', 'Repairs', 'Seller Position', 'Current Offer', 'Target', 'Max', 'Spread']);
+  check('DEAL_BAR_LABELS matches the required sequence', DEAL_BAR_LABELS.slice(), ['ARV', 'Repairs', 'Seller price', 'Current Offer', 'Target', 'Max', 'Spread']);   // Captain 2026-11-25: one operator label, "Seller price"
 }
 
 // ============================================================

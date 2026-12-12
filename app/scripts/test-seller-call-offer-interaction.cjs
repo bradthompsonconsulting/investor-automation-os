@@ -50,8 +50,13 @@
  *      could not be stored, block and send nothing.
  *
  * Confirm Accept uses the same save coordinator; its ordering is covered
- * directly in test-current-offer-save-coordinator.cjs (the fixture here
- * cannot reach Offer Ready).
+ * directly in test-current-offer-save-coordinator.cjs.
+ *
+ * Seller Workspace Part 3 (C-D3, Captain GO 2026-11-29): a Current Offer is saved only while the deal is OFFER READY.
+ * Both fixture deals are therefore made objectively Offer Ready exactly as seller-call-offer-ready-fixture.cjs does
+ * (the app's own ARV approval / property identity / transaction / seller price notes, the contact repairs seed, ARV and
+ * Assignment Mode on the Opportunity, the PB-D56 investor policy). Every check below is unchanged: it still proves the
+ * Current Offer save bookkeeping, now on deals where saving is permitted.
  *
  * A hold either delays the REQUEST (the server has not applied it yet) or,
  * with `early`, delays only the RESPONSE (the server answered on arrival and
@@ -68,6 +73,26 @@ Module._extensions['.ts'] = (module, filename) => module._compile(ts.transpileMo
 }).outputText, filename);
 const { getConfig } = require(path.join(APP, 'shared/ghl-config.ts'));
 const OFFER_FIELD = getConfig('test').opportunityFacts.currentOffer;
+const CFG = getConfig('test');
+const { formatArvApprovalNote } = require(path.join(APP, 'src/lib/arv-persist.ts'));
+const { formatPropertyIdentityConfirmationNote, formatTransactionAssumptionsNote, formatSellerPricePositionNote } = require(path.join(APP, 'src/lib/seller-call-readiness-carriers.ts'));
+const { POLICY_VALUES } = require('./harness/seller-call-offer-ready-fixture.cjs');
+const READY_ARV = 650000;
+const READY_ADDRESS = { address1: '123 Fixture Ln', city: 'Austin', state: 'TX', postalCode: '78701' };
+const READY_DISPLAY = '123 Fixture Ln, Austin, TX, 78701';
+/** Part 3 (C-D3): the readiness evidence for one fixture deal, written with the app's own formatters. */
+function readyNotes(c) {
+  const n = (id, body) => ({ id: `${c}-${id}`, body, dateAdded: '2026-09-30T15:00:00.000Z' });
+  return [
+    n('arv', formatArvApprovalNote({ kind: 'approved', amount: READY_ARV, recommendedArv: READY_ARV, revision: 1 }, {
+      approvedAt: '2026-09-30T15:00:00.000Z', operator: 'Brad Thompson', opportunityId: opp(c), evidenceState: 'HIGH', reconciliationOutcome: 'RECOMMENDED', acceptedCompCount: 5, searchLevel: 'STANDARD',
+      source: { kind: 'PROPSTREAM_COMPARABLE_CSV', version: 'propstream-comparable-csv-v1', fileName: 'fixture-comps.csv', importedAt: '2026-09-30T14:55:00.000Z' } })),
+    n('identity', formatPropertyIdentityConfirmationNote({ opportunityId: opp(c), at: '2026-09-30T15:01:00.000Z', operator: null, status: 'confirmed', address: READY_DISPLAY })),
+    n('transaction', formatTransactionAssumptionsNote({ opportunityId: opp(c), at: '2026-09-30T15:02:00.000Z', operator: null,
+      transactionStructure: { kind: 'value', value: 'Assignment of contract' }, closingPossession: { kind: 'value', value: 'Close in 30 days; vacant at closing' }, titleComplications: { kind: 'none' } })),
+    n('seller-price', formatSellerPricePositionNote({ opportunityId: opp(c), at: '2026-09-30T15:03:00.000Z', operator: null, kind: 'price', price: 425000 })),
+  ];
+}
 
 let checks = 0;
 let failures = 0;
@@ -85,7 +110,8 @@ const opp = (c) => `${c}-opp`;
 let db;
 function resetDb({ aOffer = null, bOffer = null } = {}) { db = { [opp(A)]: aOffer, [opp(B)]: bOffer }; }
 const oppListRow = (c) => ({ id: opp(c), contactId: c, contactName: FIRST[c], opportunityName: `${FIRST[c]} deal`, phone: '', email: '', stageId: 'fixture-stage',
-  customFields: db[opp(c)] === null ? [] : [{ id: OFFER_FIELD, fieldValueNumber: db[opp(c)] }] });
+  customFields: [{ id: CFG.opportunityFacts.arv, fieldValueNumber: READY_ARV }, { id: CFG.opportunityFields.assignmentMode, fieldValueString: 'Standard Minimum' },
+    ...(db[opp(c)] === null ? [] : [{ id: OFFER_FIELD, fieldValueNumber: db[opp(c)] }])] });
 let log = [];
 let holds = [];
 let refuseNext = 0;          // next N writes answer 403 (definite refusal)
@@ -121,12 +147,13 @@ function answer(req) {
     case 'write':
       if (req.op !== 'opportunity.currentOffer' || !(req.target in db)) return { status: 400, body: { error: `fixture does not model ${req.op}` } };
       db[req.target] = req.args.value; return { status: 200, body: { confirmed: true } };
-    case 'opp-read': return { status: 200, body: { opportunity: { id: req.target, customFields: db[req.target] === null ? [] : [{ id: OFFER_FIELD, fieldValue: db[req.target] }] } } };
-    case 'notes': return { status: 200, body: { notes: [{ id: `${req.contact}-n1`, body: `Seed note for ${FIRST[req.contact]}`, dateAdded: '2026-09-30T12:00:00.000Z' }] } };
-    case 'detail': return { status: 200, body: { contact: { id: req.contact, firstName: FIRST[req.contact], lastName: 'Fixture', phone: '+15555550100', customFields: [] } } };
+    case 'opp-read': return { status: 200, body: { opportunity: { id: req.target, customFields: [{ id: CFG.opportunityFacts.arv, fieldValue: READY_ARV }, { id: CFG.opportunityFields.assignmentMode, fieldValue: 'Standard Minimum' },
+      ...(db[req.target] === null ? [] : [{ id: OFFER_FIELD, fieldValue: db[req.target] }])] } } };
+    case 'notes': return { status: 200, body: { notes: [{ id: `${req.contact}-n1`, body: `Seed note for ${FIRST[req.contact]}`, dateAdded: '2026-09-30T12:00:00.000Z' }, ...readyNotes(req.contact)] } };
+    case 'detail': return { status: 200, body: { contact: { id: req.contact, firstName: FIRST[req.contact], lastName: 'Fixture', phone: '+15555550100', ...READY_ADDRESS, customFields: [{ id: CFG.fields.estimatedRepairs, value: 40000 }] } } };
     case 'row': return { status: 200, body: { id: req.contact, firstName: FIRST[req.contact], lastName: 'Fixture', phone: '+15555550100', tags: [] } };
     case 'ghl-opportunities': return { status: 200, body: { pipelineId: 'fixture-pipeline', stages: [], opportunities: [oppListRow(A), oppListRow(B)] } };
-    case 'ghl-underwriting-policy': return { status: 200, body: { values: [] } };
+    case 'ghl-underwriting-policy': return { status: 200, body: { values: POLICY_VALUES } };
     case 'ghl-contact-conversations': return { status: 200, body: { messages: [], conversations: [] } };
     default: return { status: 404, body: { error: `fixture does not model ${req.kind}` } };
   }
@@ -227,8 +254,13 @@ async function main() {
     /* Each case starts from a full page load: the Current Offer save
        coordinator is shared by the whole loaded app (an unresolved deal
        stays blocked across in-app navigation), so only a reload resets it. */
+    /* B15 Seller Workspace findings (2026-11-30): each case also starts with no unsaved Current Offer kept in this
+       browser. Since B15-30 (3b19955d) an unsaved amount is kept per deal in localStorage and re-applied when the deal
+       reopens; without this, case 3's refused 260000 came back in case 4 as a (correct) "Draft" over GHL's 300000. */
+    const clearOfferDrafts = () => page.evaluate(() => { for (const k of Object.keys(localStorage)) if (k.startsWith('iaos-contact-draft:v1:offer|')) localStorage.removeItem(k); });
     const fresh = async (opts, c) => {
       resetDb(opts); log = []; holds = []; refuseNext = 0; failReadbackNext = 0; bf.reset();
+      await clearOfferDrafts();
       await page.goto(`${base}/scripts/harness/contact-isolation/index.html`);
       await page.waitForFunction(() => typeof window.__iaosNavigate === 'function', null, { timeout: 60000 });
       await open(c);
@@ -268,6 +300,35 @@ async function main() {
     await until(async () => (await input().inputValue()) !== '', 'restored');
     await until(async () => (await note()) !== null, 'restored note');
     check('4 a restored carrier amount is "Recorded in GHL", with no write', (await noteStarts('Recorded in GHL')) && writes().length === 0, { note: await note(), w: writes().length });
+
+    // 4b-4e (B15 Seller Workspace findings, 2026-11-30) -- what the operator sees when a deal reopens, across a reload
+    // and a deal switch: a confirmed amount stays "Recorded", an unsaved edit comes back as "Draft", each deal its own.
+    const reopen = async (c) => {
+      /* A full page load of the harness (the app's own URL is not served after a reload), keeping this browser's storage. */
+      await page.goto(`${base}/scripts/harness/contact-isolation/index.html`);
+      await page.waitForFunction(() => typeof window.__iaosNavigate === 'function', null, { timeout: 60000 });
+      await open(c); await until(async () => (await note()) !== null, `${c} note after reload`);
+    };
+    const shown = async () => ({ input: await input().inputValue(), note: await note() });
+    await reopen(A);
+    const r4b = await shown();
+    check('4b after a full reload the confirmed amount is still 300000 and "Recorded in GHL", with no write',
+      r4b.input === '300000' && r4b.note.startsWith('Recorded in GHL') && writes().length === 0, r4b);
+    await input().fill('310000');
+    await page.waitForTimeout(300);
+    await reopen(A);
+    const r4c = await shown();
+    check('4c an unsaved edit (310000, never blurred) comes back after a reload as "Draft", with no write; GHL keeps 300000',
+      r4c.input === '310000' && r4c.note.startsWith('Draft — not saved yet') && writes().length === 0 && db[opp(A)] === 300000, r4c);
+    db[opp(B)] = 200000;
+    await open(B); await until(async () => (await input().inputValue()) === '200000', 'B restored').catch(() => {});
+    const r4d = await shown();
+    check('4d switching to deal B shows B\'s own confirmed 200000 as "Recorded in GHL" -- never A\'s draft',
+      r4d.input === '200000' && (r4d.note || '').startsWith('Recorded in GHL'), r4d);
+    await open(A); await until(async () => (await input().inputValue()) === '310000', 'A draft back').catch(() => {});
+    const r4e = await shown();
+    check('4e switching back to deal A shows A\'s unsaved 310000 as "Draft" again, and nothing was written for either deal',
+      r4e.input === '310000' && (r4e.note || '').startsWith('Draft — not saved yet') && writes().length === 0 && db[opp(A)] === 300000 && db[opp(B)] === 200000, r4e);
 
     // 5 — A's late completion vs B: never confirms B's draft, never suppresses B's save of the SAME amount.
     await fresh({}, A);

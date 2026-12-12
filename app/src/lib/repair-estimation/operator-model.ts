@@ -460,9 +460,33 @@ export interface OperatorEstimate {
   estimate: RepairEstimate;
   provisional: boolean;
   incomplete: boolean;
+  /** Captain 2026-11-21 (Brad's acceptance case): the estimate may be approved as it stands -- at least ONE explicit
+   *  answer (a valid amount on a row, $0 and Good included, or a Miscellaneous amount) and nothing unresolved except
+   *  rows left untouched ("Not asked", no amount). Untouched rows stay unknown and out of the total; an entirely blank
+   *  estimate is never approvable. An invalid amount, or a condition whose amount was cleared, still blocks. */
+  approvable: boolean;
+  /** Rows left untouched ("Not asked", no amount): unknown, not in the total. */
+  notAskedRows: number;
   knownSubtotal: number;
   unansweredSubtotal: number;
   total: number;
+}
+
+/** The approval rule over the operator's answers (see `OperatorEstimate.approvable`). Pure. */
+export function approvalReadiness(answers: Answers, misc: MiscAnswer = EMPTY_MISC): { approvable: boolean; notAskedRows: number } {
+  let answered = 0, blocked = 0, notAsked = 0;
+  for (const row of OPERATOR_ROWS) {
+    const a = answers[row.system] ?? EMPTY_ANSWER;
+    const parsed = parseKnownAmount(a.amount);
+    if (parsed.kind === "invalid") blocked += 1;
+    else if (parsed.kind === "value") answered += 1;
+    else if (a.condition === "not_asked") notAsked += 1;
+    else blocked += 1;   // a condition whose amount was cleared: unresolved, never quietly unknown
+  }
+  const m = parseKnownAmount(misc.amount);
+  if (m.kind === "invalid") blocked += 1;
+  else if (m.kind === "value") answered += 1;
+  return { approvable: answered > 0 && blocked === 0, notAskedRows: notAsked };
 }
 
 /**
@@ -496,11 +520,14 @@ export function operatorEstimate(
   misc: MiscAnswer = EMPTY_MISC,
 ): OperatorEstimate {
   const estimate = compute(buildLines(answers, misc));
+  const readiness = approvalReadiness(answers, misc);
   return {
     mode: "rows",
     estimate,
     provisional: false, // retained result-shape compatibility; no provisional state exists
     incomplete: estimate.unpricedRisks.length > 0,
+    approvable: readiness.approvable,
+    notAskedRows: readiness.notAskedRows,
     knownSubtotal: estimate.indicatedSubtotal,
     unansweredSubtotal: estimate.components.unknownRiskReserves,
     total: rowsTotal(estimate),

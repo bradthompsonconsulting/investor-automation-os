@@ -31,11 +31,48 @@ import { getConfig, DEAL_CALCULATION_SAVE_ENABLED } from "../../../shared/ghl-co
 /** B15-25 Phase 2 (Jess RULING 2026-10-30): the Deal Calculation ledger note -- a working calculation, never an approval. */
 import { parseDealCalculationNote, latestDealCalculationForOpportunity, basisFromOpportunityFields, validateDealCalculationAgainst } from "../../../src/lib/deal-calculation-carrier";
 import { latestOutcomeNoteForOpportunity } from "../../../src/lib/seller-call-outcome";
-const parsers: ((body: string) => any)[] = [parseArvApprovalNote, parseOutcomeNote, parsePropertyIdentityConfirmationNote, parseTransactionAssumptionsNote, parseSellerPricePositionNote, parseSellerPositionNote, parseSellerConversationNote, parseReadinessHumanActionNote, parseReadinessDecisionInvalidationNote, parseContractReadyChecklistNote, parseNegotiationOverrideNote, parseBuyerEntityOverrideNote, parsePartySignerFactsNote, parsePropertyLegalDescriptionFactsNote, parseLeaseDisclosureFactsNote, parseEarnestMoneyOptionFactsNote, parseTitleSurveyFactsNote, parsePropertyConditionFactsNote, parseClosingPossessionFactsNote, parseSettlementExpenseFactsNote, parseRepresentationFactsNote, parseAddendaApplicabilityFactsNote, parseSellerEquitableInterestDisclosureNote, parseAttorneyManualFieldDispositionNote, parseSellerNoticeConfirmationFactsNote, parseBuyerBusinessConfigFactsNote, parseSellerSigningModelNote, parseBradContractAuthorizationNote, parseDispositionHandoffNote, parseExecutedTermsAttestationNote, parseContractLifecycleNote, parseUnderContractNote, parseContractProjectionSyncNote, parseContractSendNote, parseSignerMappingAttestationNote, parseDealCalculationNote];
+/** INV-104: the existing readiness rules, assembled from fresh records (shared with the Seller Call page's helpers). */
+import { deriveAuthoritativeReadiness, type AuthoritativeReadiness, type ReadinessIds } from "../../../src/lib/authoritative-offer-readiness";
+import type { ParsedReadinessHumanAction } from "../../../src/lib/seller-call-readiness-carriers";
+/** Repairs approval (Jess D1/D4, Captain GO, 2026-11-20): the deal-and-amount approval note. Accepted only for a deal owned
+ *  by this contact (the common check below) and only when its amount equals the deal's CURRENT repair total, read fresh
+ *  here -- a stale deal or amount is refused before anything is sent. */
+import { parseRepairApprovalNote } from "../../../src/lib/repair-approval-ledger";
+/** B15-30 / INV-140: one property's callback cancellation (Captain GO 2026-12-02). Common checks only: the deal must be this contact's. */
+import { parseCallbackCancelNote } from "../../../src/lib/callback-cancel-note";
+const parsers: ((body: string) => any)[] = [parseArvApprovalNote, parseOutcomeNote, parsePropertyIdentityConfirmationNote, parseTransactionAssumptionsNote, parseSellerPricePositionNote, parseSellerPositionNote, parseSellerConversationNote, parseReadinessHumanActionNote, parseReadinessDecisionInvalidationNote, parseContractReadyChecklistNote, parseNegotiationOverrideNote, parseBuyerEntityOverrideNote, parsePartySignerFactsNote, parsePropertyLegalDescriptionFactsNote, parseLeaseDisclosureFactsNote, parseEarnestMoneyOptionFactsNote, parseTitleSurveyFactsNote, parsePropertyConditionFactsNote, parseClosingPossessionFactsNote, parseSettlementExpenseFactsNote, parseRepresentationFactsNote, parseAddendaApplicabilityFactsNote, parseSellerEquitableInterestDisclosureNote, parseAttorneyManualFieldDispositionNote, parseSellerNoticeConfirmationFactsNote, parseBuyerBusinessConfigFactsNote, parseSellerSigningModelNote, parseBradContractAuthorizationNote, parseDispositionHandoffNote, parseExecutedTermsAttestationNote, parseContractLifecycleNote, parseUnderContractNote, parseContractProjectionSyncNote, parseContractSendNote, parseSignerMappingAttestationNote, parseRepairApprovalNote, parseCallbackCancelNote, parseDealCalculationNote];
+/** INV-104: a definite refusal decided before anything is sent; ghl-write returns it as `outcome: "not_sent"` with `code`. */
+export const ACCEPTANCE_NOT_AUTHORIZED = "acceptance_not_authorized" as const;
+export const READINESS_DECISION_REFUSED = "readiness_decision_refused" as const;
+export class LedgerNoteRefused extends Error {
+  constructor(readonly code: typeof ACCEPTANCE_NOT_AUTHORIZED | typeof READINESS_DECISION_REFUSED, message: string, readonly reasons: string[] = []) { super(message); }
+}
+const READINESS_IDS = (): ReadinessIds => {
+  const c = getConfig(process.env.IAOS_ENV);
+  return {
+    customValues: c.customValues as unknown as Record<string, string>,
+    opportunity: { arv: c.opportunityFacts.arv, repairs: c.opportunityFacts.repairs, askingPrice: c.opportunityFacts.askingPrice, assignmentMode: c.opportunityFields.assignmentMode },
+    contact: { arv: c.fields.arv, repairs: c.fields.estimatedRepairs, askingPrice: c.fields.askingPrice },
+  };
+};
+/** Fresh contact and policy reads, then the shared derivation. Any read failure is `{ ok: false }` (fail closed). */
+async function authoritativeReadiness(boundary: GhlBoundary, contactId: string, opportunity: any, notes: { body: string }[], candidateDecision?: ParsedReadinessHumanAction): Promise<AuthoritativeReadiness> {
+  let contact: any, policyValues: { id: string; value: string }[];
+  try { contact = await boundary.contact(contactId); } catch { return { ok: false, reason: "the contact could not be read" }; }
+  try { policyValues = await boundary.policyValues(); } catch { return { ok: false, reason: "the underwriting policy could not be read" }; }
+  /* Bones R3 ACCEPT: the actual acceptance path applies same-deal precedence too -- an unresolved Underwriting save,
+     or an unreadable authority where the path is active, keeps repairs unapproved here, whatever the notes say. */
+  const repairAuthority = await boundary.repairAuthority(String(opportunity?.id ?? ""));
+  return deriveAuthoritativeReadiness({ opportunity, contact, notes, policyValues, ids: READINESS_IDS(), opportunityFieldShape: "singular", candidateDecision, repairAuthority });
+}
+function readinessReasons(a: AuthoritativeReadiness): string[] {
+  if (!a.ok) return [a.reason];
+  return a.readiness.reasons.map((r) => r.message).slice(0, 6);
+}
 export async function validateLedgerNote(boundary: GhlBoundary, contactId: string, body: string, operatorEmail: string) {
   const record = parsers.map(parse => parse(body)).find(Boolean);
   if (!record) {
-    if (/^IAOS (?:ARV|OFFER|CONTRACT|BRAD|SELLER|PROPERTY|TRANSACTION|READINESS|UNDER|DISPOSITION|EXECUTED|SIGNER|NEGOTIATION|BUYER|PARTY|LEASE|EARNEST|TITLE|CLOSING|SETTLEMENT|REPRESENTATION|ADDENDA|ATTORNEY|DEAL)/.test(body)) throw new Error("Malformed or undeclared ledger note");
+    if (/^IAOS (?:ARV|OFFER|CONTRACT|BRAD|SELLER|PROPERTY|TRANSACTION|READINESS|UNDER|DISPOSITION|EXECUTED|SIGNER|NEGOTIATION|BUYER|PARTY|LEASE|EARNEST|TITLE|CLOSING|SETTLEMENT|REPRESENTATION|ADDENDA|REPAIR|ATTORNEY|DEAL)/.test(body)) throw new Error("Malformed or undeclared ledger note");
     return;
   }
   if (record.operator !== undefined && record.operator !== null && record.operator !== "brad" && !(parseArvApprovalNote(body) && record.operator === "Brad Thompson")) throw new Error("Ledger operator does not match authenticated Brad");
@@ -50,6 +87,12 @@ export async function validateLedgerNote(boundary: GhlBoundary, contactId: strin
     identifier(conversation.callId);
     if (notes.some((n) => { const p = parseSellerConversationNote(n.body); return p !== null && p.callId === conversation.callId && p.opportunityId !== conversation.opportunityId; })) throw new Error("Conversation call id belongs to another opportunity");
   }
+  const repairApproval = parseRepairApprovalNote(body);
+  if (repairApproval) {
+    const current = fieldValue(opportunity.customFields, getConfig(process.env.IAOS_ENV).opportunityFacts.repairs, "opportunity").value;
+    const amount = typeof current === "number" ? current : typeof current === "string" && /^\d+(\.\d+)?$/.test(current.trim()) ? Number(current) : null;
+    if (amount === null || amount !== repairApproval.amount) throw new Error("Repair approval must match the deal's current repair total");
+  }
   const arv = parseArvApprovalNote(body);
   if (arv && fieldValue(opportunity.customFields, getConfig(process.env.IAOS_ENV).opportunityFacts.arv, "opportunity").value !== arv.approvedArv) throw new Error("ARV approval must match confirmed opportunity ARV");
   const outcome = parseOutcomeNote(body);
@@ -59,6 +102,34 @@ export async function validateLedgerNote(boundary: GhlBoundary, contactId: strin
     if (outcome.kind === "accept") {
       const value = fieldValue(opportunity.customFields, getConfig(process.env.IAOS_ENV).opportunityFacts.currentOffer, "opportunity").value;
       if (typeof value !== "number" || value <= 0 || outcome.snapshot.currentOffer !== value) throw new Error("Accepted price must match confirmed Current Offer");
+      /* INV-104 (Bones 2026-11-10): a matching price is not authority. Readiness is derived HERE from fresh records
+         with the existing rules (lib/authoritative-offer-readiness.ts); whatever the browser's snapshot claims is
+         never consulted. Only objective OFFER_READY, or a CURRENT override (effectiveStatus), may record an agreement. */
+      const authority = await authoritativeReadiness(boundary, contactId, opportunity, notes);
+      if (!authority.ok) throw new LedgerNoteRefused(ACCEPTANCE_NOT_AUTHORIZED, `The agreement was not recorded: ${authority.reason}.`);
+      if (authority.readiness.effectiveStatus !== "OFFER_READY") {
+        const reasons = readinessReasons(authority);
+        throw new LedgerNoteRefused(ACCEPTANCE_NOT_AUTHORIZED, `The agreement was not recorded: the deal is not Offer Ready on its current records${reasons.length ? ` (${reasons.join("; ")})` : ""}.`, reasons);
+      }
+    }
+  }
+  /* INV-104 (Bones 2026-11-10): a readiness decision must agree with the deal's current records. Evaluated as the
+     latest decision against fresh evidence with the existing currency rule (isReadinessDecisionCurrent): its snapshot
+     must match the live evidence. "approved" only agrees with an objective OFFER_READY (it never manufactures one);
+     "overridden" needs its reason. Production still refuses "approved" first (production-write-scope.ts). The
+     above-Max negotiation override is a different note and is not touched here. */
+  const decision = parseReadinessHumanActionNote(body);
+  if (decision) {
+    const authority = await authoritativeReadiness(boundary, contactId, opportunity, notes, decision);
+    if (!authority.ok) throw new LedgerNoteRefused(READINESS_DECISION_REFUSED, `The readiness decision was not recorded: ${authority.reason}.`);
+    if (!authority.decision || !authority.decision.current) {
+      throw new LedgerNoteRefused(READINESS_DECISION_REFUSED, "The readiness decision was not recorded: its evidence does not match the deal's current records. Reload and decide again.", authority.decision?.staleBecause ?? []);
+    }
+    if (decision.kind === "overridden" && (typeof decision.reason !== "string" || decision.reason.trim() === "")) {
+      throw new LedgerNoteRefused(READINESS_DECISION_REFUSED, "The readiness decision was not recorded: an override needs its reason.");
+    }
+    if (decision.kind === "approved" && authority.objectiveStatus !== "OFFER_READY") {
+      throw new LedgerNoteRefused(READINESS_DECISION_REFUSED, "The readiness decision was not recorded: \"approved\" needs the deal to be Offer Ready on its own evidence; use an override with a reason instead.", readinessReasons(authority));
     }
   }
   /* B15-25 Phase 2 (Jess RULING 2026-10-30; Captain approved P2-1..P2-5). A Deal Calculation note is a working

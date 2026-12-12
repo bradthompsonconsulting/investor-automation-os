@@ -120,6 +120,7 @@ const readAuth = require('../netlify/functions/lib/app-read-auth.ts');
 const { getConfig } = require('../shared/ghl-config.ts');
 const config = getConfig('test');
 const barrierLib = require('../netlify/functions/lib/current-offer-barrier.ts');
+const INV104 = require('./lib/inv104-readiness-fixture.cjs');
 const OFFER_FIELD = config.opportunityFacts.currentOffer;
 const HEAD_KEY = 'current-offer/head/' + require('node:crypto').createHash('sha256').update(`test:${config.locationId}:fixture-opportunity`).digest('hex');
 let seedHead = true;
@@ -132,19 +133,21 @@ const opportunity = { id: 'fixture-opportunity', contactId: contact.id, location
 const contactB = { id: 'fixture-contact-b', locationId: config.locationId, customFields: [], tags: [], phone: '+15555550102' };
 const opportunityB = { id: 'fixture-opportunity-b', contactId: contactB.id, locationId: config.locationId, customFields: [] };
 let notes = [];
+let inv104Seed = [];   // INV-104: deal A's readiness decision, seen by the server's fresh notes read only (never counted)
 let ghlWrites = [];
 const reply = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data), text: async () => JSON.stringify(data) });
 global.fetch = async (url, init = {}) => {
   const parsed = new URL(url); const pathname = parsed.pathname; const method = init.method || 'GET';
   assert.equal(parsed.origin, 'https://services.leadconnectorhq.com', 'no external network');
   const req = { method, pathname, body: init.body ? JSON.parse(init.body) : null };
+  if (pathname === `/locations/${config.locationId}/customValues` && method === 'GET') return reply(INV104.policyReply([]));   // INV-104: the policy read
   if (pathname === `/contacts/${contactB.id}/notes`) {
     if (method === 'POST') { ghlWrites.push(req); throw new Error('no note is ever sent to deal B in these checks'); }
     return reply({ notes: [] });
   }
   if (pathname === `/contacts/${contact.id}/notes`) {
     if (method === 'POST') { ghlWrites.push(req); const note = { id: `note-${notes.length}`, body: req.body.body }; notes.push(note); return reply({ note }); }
-    return reply({ notes });
+    return reply({ notes: [...inv104Seed, ...notes] });
   }
   const object = { [`/contacts/${contact.id}`]: contact, [`/opportunities/${opportunity.id}`]: opportunity, [`/contacts/${contactB.id}`]: contactB, [`/opportunities/${opportunityB.id}`]: opportunityB }[pathname] ?? null;
   if (!object) throw new Error('Unexpected mocked request: ' + pathname);
@@ -192,6 +195,9 @@ function fresh() {
   origin.clear(); etags.clear(); edge.clear(); ghlWrites = []; notes = []; pauses = [];
   opportunity.customFields = []; contact.customFields = []; opportunityB.customFields = []; contactB.customFields = []; STALE_READS = 2; frozen = () => false; loseSwap = () => false; failWrite = () => false; readKeys.clear(); warnings.length = 0; enableSaving();
   // As in Production for this deal: its head record already exists (released, current null).
+  /* INV-104: the server derives readiness before recording an agreement; deal A carries a CURRENT override (snapshot =
+     its own live evidence), as an operator would record before Confirm Accept (lib/inv104-readiness-fixture.cjs). */
+  inv104Seed = [{ id: 'inv104-override', body: INV104.liveDecisionNote({ config, opportunity, contact, notes: [] }) }];
   if (seedHead) { origin.set(HEAD_KEY, { v: 2, current: null, at: '2026-10-11T00:00:00.000Z' }); etags.set(HEAD_KEY, 'etag-' + (++etagSeq)); }
 }
 // Status as the page polls it; an eventual read may lag, so poll a few times as the page does.

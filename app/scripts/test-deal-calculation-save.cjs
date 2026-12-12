@@ -48,6 +48,8 @@ const MUTATIONS = {
     { from: '    if (unconfirmed.current.has(opportunityId)) { setSave({ kind: "unconfirmed", checked: false }); return; }\n', to: '' },
     { from: '  const blocked = save.kind === "saving" || save.kind === "unconfirmed";', to: '  const blocked = save.kind === "saving";' },
   ],
+  /* Seller Workspace Part 3: the save sends the private Considering Offer in its note. */
+  'private-sent': [{ from: 'repairsQuick: repairs as number | null, testPrice: null,', to: 'repairsQuick: repairs as number | null, testPrice: wholeDollars(parseAcquisitionPriceInput(figures.testPriceInput)) as number | null,' }],
   'unchanged-resave': [{ from: '        setBasedOn(l.saved); setSave({ kind: "unchanged", at: l.saved }); return;   // nothing sent', to: '        void 0;' }],
   /* Integration controls (page). I1: the panel ignores the page's choice and takes the contact's first deal. */
   'panel-own-deal': [{ file: 'page', from: 'opportunityId={context && context.kind === "deal" && context.contactId === linkedContactId ? context.opportunityId : null}', to: 'opportunityId={deals && deals.length ? deals[0].id : null}' }],
@@ -66,7 +68,7 @@ const mutation = mutationName ? MUTATIONS[mutationName] : null;
 if (mutationName && !mutation) { console.error('ABORT: unknown mutation ' + mutationName + '; known: ' + Object.keys(MUTATIONS).join(', ')); process.exit(2); }
 let mutationApplied = 0;
 
-const FLOOR = 44;
+const FLOOR = 47;
 let checks = 0, failures = 0;
 function check(name, ok, detail) {
   checks += 1; if (!ok) failures += 1;
@@ -170,6 +172,13 @@ async function main() {
     await T('deal-calc-saved-empty').waitFor({ timeout: 60000 });
     check('3 one deal auto-selects (PB-D55); the explainer is the I2 copy (browser autosave vs Save Calculation to Deal)', (await visible('deal-calc-deal-selected')) && (await T('deal-calc-deal-select').count()) === 0 && (await T('deal-calc-save-explainer').innerText()).trim() === 'Your calculations are saved automatically in this browser. To save a working calculation to your deal in GHL, select Save Calculation to Deal.');
 
+    /* Seller Workspace Part 3 (Jess GO 2026-11-30): a recorded Current Offer on the deal and an offer-history note on the
+       contact. Both must come through the save unchanged. */
+    const coId = await page.evaluate(() => window.__dealCalc.currentOfferField);
+    state.oppFields = [{ id: coId, fieldValue: 140000 }];
+    state.notes.push({ id: 'note-offer-history', body: 'Offer history (fixture): Current Offer $140,000 recorded 2026-11-29', dateAdded: '2026-11-29T15:00:00.000Z' });
+    const recordedBefore = JSON.stringify({ notes: state.notes, oppFields: state.oppFields });
+
     // 4 -- typing and navigation send nothing.
     await T('deal-calc-arv-input').fill('250000');
     await T('deal-calc-repairs-quick-input').fill('30000');
@@ -184,7 +193,15 @@ async function main() {
     check('5 Save sends exactly one write request', writes.length === 1, writes.map((w) => w.operation));
     check('6 that write is note.create on the linked contact, with its own request id', writes[0]?.operation === 'note.create' && writes[0]?.targetId === CONTACT && typeof writes[0]?.requestId === 'string');
     const first = writes[0] ? await parse(writes[0].args.body) : null;
-    check('7 its body is a v1 Deal Calculation carrier for the selected deal with these figures', !!first && first.opportunityId === DEAL1 && first.arvInput === 250000 && first.repairsQuick === 30000 && first.testPrice === 150000 && first.supersedes === null, first);
+    check('7 its body is a v1 Deal Calculation carrier for the selected deal with these figures', !!first && first.opportunityId === DEAL1 && first.arvInput === 250000 && first.repairsQuick === 30000 && first.testPrice === null && first.supersedes === null, first);
+    /* SW3: the private Considering Offer ($150,000 typed above) is in neither the outgoing request nor the note. */
+    const sentText = writes[0] ? JSON.stringify(writes[0]) : '';
+    const noteLines = writes[0] ? writes[0].args.body.split(String.fromCharCode(10)) : [];
+    check('SW3 the outgoing Save request omits the private Considering Offer: 150000 appears nowhere in the payload', !!writes[0] && !/150000|150,000/.test(sentText), sentText);
+    check('SW3 the GHL note omits it: its "Test purchase price" line is blank, and the note still parses as a v1 carrier', noteLines.includes('Test purchase price:') && !!first, noteLines);
+    check('SW3 the recorded Current Offer and the offer history are untouched: the only write was this one note.create, and the deal field and earlier notes are byte-identical',
+      writes.every((w) => w.operation === 'note.create') && JSON.stringify({ notes: state.notes.slice(0, -1), oppFields: state.oppFields }) === recordedBefore && first.basis.currentOffer === 140000,
+      { ops: writes.map((w) => w.operation), basis: first && first.basis });
     check('8 the status says saved to GHL -- a working calculation, not an approval', /Saved to GHL at .* not an approval/.test(await T('deal-calc-save-status').innerText()));
     await T('deal-calc-saved-item-0').waitFor({ timeout: 15000 });
     check('9 the saved calculation is listed as the latest', /\(latest\)/.test(await T('deal-calc-saved-item-0').innerText()));
@@ -234,7 +251,7 @@ async function main() {
 
     // 21 -- staleness: approved ARV changed on the deal after the saves.
     const arvId = await page.evaluate(() => window.__dealCalc.arvField);
-    state.oppFields = [{ id: arvId, fieldValue: 300000 }];
+    state.oppFields = [{ id: coId, fieldValue: 140000 }, { id: arvId, fieldValue: 300000 }];
     await linked();
     await T('deal-calc-saved-item-0').waitFor({ timeout: 30000 });
     check('21 a calculation saved before an approved-ARV change is flagged', (await T('deal-calc-stale-arv-0').count()) === 1);

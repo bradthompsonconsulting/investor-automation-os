@@ -12,7 +12,7 @@
  * (`?deal=&step=`) or open a link (Underwriting, with the deal and the exact field).
  */
 import { Link } from "react-router-dom";
-import { focusTestId } from "../lib/focus-target";
+import { focusTestId, focusPriceField } from "../lib/focus-target";
 import { markGuidedNavigation } from "../lib/lifecycle-blur";
 import type { DealStepId, NextDealStep } from "../lib/deal-next-step";
 
@@ -33,19 +33,26 @@ export type GuidedNav = {
   /** While reviewing: what Next says and does (forward one step, or back to the next unfinished step). */
   forwardLabel: string | null;
   onForward: () => void;
+  /** Captain 2026-11-25: when given, Previous returns to the screen the operator came from (the conversation's shared
+   *  back history) and is enabled by this, not by the guided step order. */
+  canPrevious?: boolean;
+  /** Called just before the suggested action jumps within this page, so Previous can come back to where it was. */
+  onJump?: () => void;
 };
 
-export default function DealNextStepPanel({ next, contactId, dealId, nav = null }: { next: NextDealStep; contactId: string; dealId: string | null; nav?: GuidedNav | null }) {
+/** `quiet` (INV-151): another control on screen is the one prominent next action. Appearance only. */
+export default function DealNextStepPanel({ next, contactId, dealId, nav = null, quiet = false }: { next: NextDealStep; contactId: string; dealId: string | null; nav?: GuidedNav | null; quiet?: boolean }) {
   if (next.kind !== "step") {
     return (
       <div data-testid="deal-next-step" data-deal={dealId ?? ""} data-step={next.kind} aria-label="Next step for this deal" style={ROW}>
-        <span style={TAG}>Next step</span>
+        <span style={TAG}>Suggested next step</span>
         <span data-testid="deal-next-step-reason" role={next.kind === "unreadable" ? "alert" : "status"} title={next.message}
           style={{ ...REASON, color: next.kind === "unreadable" ? "#F87171" : "#94A3B8" }}>{next.message}</span>
       </div>
     );
   }
   const { step, done, total } = next;
+  const go: React.CSSProperties = quiet ? PREV : NEXT;
   const d = step.destination;
   const reviewing = nav?.reviewing ?? null;
   const reason = reviewing
@@ -53,28 +60,35 @@ export default function DealNextStepPanel({ next, contactId, dealId, nav = null 
     : step.reason;
   return (
     <div data-testid="deal-next-step" data-deal={dealId ?? ""} data-step={step.id} data-reviewing={reviewing?.id ?? ""} aria-label="Next step for this deal" style={ROW}>
-      <span style={TAG}>{reviewing ? "Reviewing" : "Next step"}</span>
-      {nav ? (
-        <button type="button" data-testid="deal-previous-step-go" data-guided-nav="previous" onPointerDown={markGuidedNavigation} aria-label="Previous step" disabled={nav.previous === null}
-          title={nav.previous === null ? "This is the first step" : undefined} onClick={nav.onPrevious}
-          style={{ ...PREV, opacity: nav.previous === null ? 0.4 : 1, cursor: nav.previous === null ? "not-allowed" : "pointer" }}>
+      <span style={TAG}>{reviewing ? "Reviewing" : "Suggested next step"}</span>
+      {nav ? (() => { const off = nav.canPrevious !== undefined ? !nav.canPrevious : nav.previous === null; return (
+        <button type="button" data-testid="deal-previous-step-go" data-guided-nav="previous" onPointerDown={markGuidedNavigation} aria-label="Previous" disabled={off}
+          title={off ? "Nothing to go back to yet" : undefined} onClick={nav.onPrevious}
+          style={{ ...PREV, opacity: off ? 0.4 : 1, cursor: off ? "not-allowed" : "pointer" }}>
           ◀ Previous
         </button>
-      ) : null}
+      ); })() : null}
       {reviewing && nav ? (
-        <button type="button" data-testid="deal-next-step-go" data-guided-nav="next" onPointerDown={markGuidedNavigation} style={NEXT} aria-describedby="deal-next-step-reason" onClick={nav.onForward}>{nav.forwardLabel}</button>
+        <button type="button" data-testid="deal-next-step-go" data-guided-nav="next" onPointerDown={markGuidedNavigation} style={go} aria-describedby="deal-next-step-reason" onClick={nav.onForward}>{nav.forwardLabel}</button>
       ) : d.kind === "underwriting" ? (
-        <Link data-testid="deal-next-step-go" data-guided-nav="next" onPointerDown={markGuidedNavigation} style={NEXT} aria-describedby="deal-next-step-reason"
+        <Link data-testid="deal-next-step-go" data-guided-nav="next" onPointerDown={markGuidedNavigation} style={go} aria-describedby="deal-next-step-reason"
           to={`/contacts/${encodeURIComponent(contactId)}/underwriting?${dealId ? `deal=${encodeURIComponent(dealId)}&` : ""}focus=${encodeURIComponent(step.id)}`}>
           {step.label}
         </Link>
       ) : d.kind === "contract" ? (
-        <Link data-testid="deal-next-step-go" data-guided-nav="next" onPointerDown={markGuidedNavigation} style={NEXT} aria-describedby="deal-next-step-reason"
+        <Link data-testid="deal-next-step-go" data-guided-nav="next" onPointerDown={markGuidedNavigation} style={go} aria-describedby="deal-next-step-reason"
           to={`/contacts/${encodeURIComponent(contactId)}/contract${dealId ? `?deal=${encodeURIComponent(dealId)}` : ""}`}>
           {step.label}
         </Link>
       ) : d.kind === "seller_call" ? (
-        <button type="button" data-testid="deal-next-step-go" data-guided-nav="next" onPointerDown={markGuidedNavigation} style={NEXT} aria-describedby="deal-next-step-reason" onClick={() => { focusTestId(d.target); }}>{step.label}</button>
+        <button type="button" data-testid="deal-next-step-go" data-guided-nav="next" onPointerDown={markGuidedNavigation} style={go} aria-describedby="deal-next-step-reason" onClick={() => {
+          /* Captain walkthrough 2026-11-30: the seller's price is entered at the conversation's Price expectations question
+             (opening it records its own place in the shared back history, so Previous returns in one press).
+             CAP-073: that entry also carries where the operator was, so Previous returns to the same position. */
+          if (step.id === "seller_price") { nav?.onJump?.(); document.querySelector<HTMLElement>('[data-testid="sc-nav-price"]')?.click(); requestAnimationFrame(() => { focusPriceField(); }); return; }
+          nav?.onJump?.();
+          focusTestId(d.target);
+        }}>{step.label}</button>
       ) : (
         <span data-testid="deal-next-step-go" data-destination="ghl" style={{ ...NEXT, cursor: "default" }} aria-describedby="deal-next-step-reason">{step.label} — {d.what}</span>
       )}
