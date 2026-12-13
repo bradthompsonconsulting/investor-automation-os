@@ -18,7 +18,11 @@
   # (app/, set in the site UI), so `-- .` scopes the diff to app/. Exit 0 = skip
   # build, non-zero = build. Fails safe: if ever run from repo root instead, it
   # just always builds — it can never silently stop deploying app/ changes.
-  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- ."
+  # Skip ONLY when there is a real earlier build to compare with: if
+  # CACHED_COMMIT_REF is empty or equals COMMIT_REF (e.g. a build with no
+  # cache), the test fails non-zero and Netlify builds (2ba2c155 was skipped
+  # this way on 2026-12-13, INV-161).
+  ignore = "[ -n \"$CACHED_COMMIT_REF\" ] && [ \"$CACHED_COMMIT_REF\" != \"$COMMIT_REF\" ] && git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- ."
 
 [build.environment]
   NODE_VERSION = "22"

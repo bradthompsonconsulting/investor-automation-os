@@ -8,7 +8,11 @@
   # (client/, server/, shared/, config, app/, anything) still builds. We do NOT
   # exclude app/ — the marketing build command is UI-set and unverifiable from
   # the repo, so we don't assume it never reads app/.
-  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- ':(exclude)docs'"
+  # Skip ONLY when there is a real earlier build to compare with: if
+  # CACHED_COMMIT_REF is empty or equals COMMIT_REF (e.g. a build with no
+  # cache), the test fails non-zero and Netlify builds (2ba2c155 was skipped
+  # this way on 2026-12-13, INV-161).
+  ignore = "[ -n \"$CACHED_COMMIT_REF\" ] && [ \"$CACHED_COMMIT_REF\" != \"$COMMIT_REF\" ] && git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- ':(exclude)docs'"
 
 [[redirects]]
   from = "https://veterancashoffer.com/*"
