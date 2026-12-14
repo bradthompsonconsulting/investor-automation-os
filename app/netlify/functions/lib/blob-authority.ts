@@ -314,7 +314,12 @@ function classifyWrite(attempts: Attempt[]): WriteResult {
 type ReadResult =
   | { kind: "absent" }
   | { kind: "present"; text: string; etag: string; value: AuthorityValue }
-  | { kind: "unreadable"; reason: string };
+  | { kind: "unreadable"; reason: string; diag?: ReadDiag };
+
+/* CAP-095 (INV-115): what strongRead itself observed when it classified a read unreadable. Module-private; used only
+   by readRepairApproval's redacted diagnostic line and stripped from readAuthority's exported result. Statuses are the
+   HTTP statuses of the single sign / blob attempts the classifier used (null = no attempt recorded, or no HTTP status). */
+type ReadDiag = { signStatus: number | null; blobStatus: number | null; readFailedCause: "no_http_status" | "blob_status" | "threw" | "no_body" | "no_etag" | null };
 
 async function strongRead(cfg: ClientConfig, key: string, limitAt: number = readLimit(cfg, 0)): Promise<ReadResult> {
   const rec = recorder(cfg, limitAt);
@@ -325,11 +330,14 @@ async function strongRead(cfg: ClientConfig, key: string, limitAt: number = read
   } catch { threw = true; } finally { rec.settle(); }
   const sign = rec.attempts.find((a) => a.stage === "sign" && !a.suppressed);
   const blob = rec.attempts.find((a) => a.stage === "blob" && !a.suppressed);
-  if (!sign || sign.status !== 200 || !blob) return { kind: "unreadable", reason: "sign_failed" };
+  const diag = (readFailedCause: ReadDiag["readFailedCause"] = null): ReadDiag =>
+    ({ signStatus: sign ? sign.status : null, blobStatus: blob ? blob.status : null, readFailedCause });
+  if (!sign || sign.status !== 200 || !blob) return { kind: "unreadable", reason: "sign_failed", diag: diag() };
   if (blob.status === 404 && !threw && got === null) return { kind: "absent" };
-  if (blob.status !== 200 || threw || !got || typeof got.data !== "string" || !got.etag) return { kind: "unreadable", reason: "read_failed" };
+  if (blob.status !== 200 || threw || !got || typeof got.data !== "string" || !got.etag)
+    return { kind: "unreadable", reason: "read_failed", diag: diag(blob.status === null ? "no_http_status" : blob.status !== 200 ? "blob_status" : threw ? "threw" : !got || typeof got.data !== "string" ? "no_body" : "no_etag") };
   const value = parseAuthorityText(got.data);
-  if (!value) return { kind: "unreadable", reason: "invalid_value" };
+  if (!value) return { kind: "unreadable", reason: "invalid_value", diag: diag() };
   return { kind: "present", text: got.data, etag: got.etag, value };
 }
 
@@ -381,6 +389,7 @@ export async function readAuthority(client: AuthorityClient, scope: string): Pro
   const cfg = clientConfigs.get(client as object);
   if (!cfg || !nonEmpty(scope)) return { kind: "unreadable", reason: "refused_input" };
   const r = await strongRead(cfg, authorityKey(scope));
+  if (r.kind === "unreadable") return { kind: "unreadable", reason: r.reason }; // CAP-095: diag never leaves the module
   if (r.kind !== "present") return r;
   const opId = r.value.state === "IDLE" ? null : r.value.op.opId;
   return { kind: "present", state: r.value.state, v: r.value.v, epoch: r.value.epoch, etag: r.etag, opId };
@@ -1235,6 +1244,25 @@ function parseCompletion(c: Record<string, unknown>): Observed | null {
   return { observedId: c.observedId, observedTotal: c.observedTotal as number, noteId: c.noteId };
 }
 
+/* CAP-095 (INV-115, Brad GO 2026-12-14): ONE redacted line at each of readRepairApproval's two first-read
+   evidence_unavailable returns, so a hosted function log can tell an unreadable authority record from an unusable
+   GHL opportunity reply. Log-only: no read, retry, write or result changes. Fields are fixed: closed labels and
+   observed HTTP status numbers only. Never an id, key, scope, site, token, body, field value, amount or error text.
+   A null status means no HTTP status was observed; it cannot tell a timeout from an abort or a network failure. */
+type EvidenceUnavailableLine =
+  | { branch: "authority_unreadable"; authorityReason: string; signStatus: number | null; blobStatus: number | null; readFailedCause: ReadDiag["readFailedCause"] }
+  | { branch: "opportunity_unusable"; authority: "absent" | "IDLE"; ghlStatus: number | null;
+      ghlOutcome: "no_http_status" | "http_status_not_200" | "body_null_or_unparsed" | "body_not_object" | "no_opportunity_object" };
+const AUTHORITY_REASONS = new Set(["sign_failed", "read_failed", "invalid_value"]);
+function logEvidenceUnavailable(line: EvidenceUnavailableLine): void {
+  const status = (n: number | null) => (typeof n === "number" && Number.isInteger(n) ? n : null);
+  const out = line.branch === "authority_unreadable"
+    ? { branch: line.branch, authorityReason: AUTHORITY_REASONS.has(line.authorityReason) ? line.authorityReason : "other",
+        signStatus: status(line.signStatus), blobStatus: status(line.blobStatus), readFailedCause: line.readFailedCause }
+    : { branch: line.branch, authority: line.authority, ghlStatus: status(line.ghlStatus), ghlOutcome: line.ghlOutcome };
+  try { console.warn("[repair-approval-reader] evidence_unavailable", JSON.stringify(out)); } catch { /* logging never affects the result */ }
+}
+
 /**
  * Point-in-time check, not an atomic Netlify/GHL snapshot, and never computed
  * OFFER READY: strong read A -> GHL evidence checks against A's own content
@@ -1252,12 +1280,21 @@ export async function readRepairApproval(client: AuthorityClient, transport: Tar
     ({ kind: "not_verified", reason, text: READER_TEXT.notVerified, total });
   const key = authorityKey(scope);
   const a1 = await strongRead(cfg, key);
-  if (a1.kind === "unreadable") return nv("evidence_unavailable");
+  if (a1.kind === "unreadable") {
+    logEvidenceUnavailable({ branch: "authority_unreadable", authorityReason: a1.reason, signStatus: a1.diag ? a1.diag.signStatus : null,
+      blobStatus: a1.diag ? a1.diag.blobStatus : null, readFailedCause: a1.diag ? a1.diag.readFailedCause : null });
+    return nv("evidence_unavailable");
+  }
   const opp = await ghlCall(t, "GET", `/opportunities/${encodeURIComponent(opportunityId)}`, undefined, gateFor(cfg, 0));
   const o = opp.status === 200 && isPlainObject(opp.json) && isPlainObject(opp.json.opportunity) ? opp.json.opportunity : null;
 
   if (a1.kind === "absent" || a1.value.state === "IDLE") {
-    if (!o) return nv("evidence_unavailable");
+    if (!o) {
+      logEvidenceUnavailable({ branch: "opportunity_unusable", authority: a1.kind === "absent" ? "absent" : "IDLE", ghlStatus: opp.status,
+        ghlOutcome: opp.status === null ? "no_http_status" : opp.status !== 200 ? "http_status_not_200"
+          : opp.json === null ? "body_null_or_unparsed" : !isPlainObject(opp.json) ? "body_not_object" : "no_opportunity_object" });
+      return nv("evidence_unavailable");
+    }
     const est = readExactlyOneField(o.customFields, t.fieldIds.repairEstimate, "number");
     if (est.kind === "none") return { kind: "none" };
     if (est.kind !== "one") return nv("evidence_ambiguous");
