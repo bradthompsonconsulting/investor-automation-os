@@ -1,0 +1,12 @@
+{
+  "_comment": "S8-C95: CAP-095 / INV-115 redacted repair-approval diagnostics (Brad GO 2026-12-14; Bones 02 REVISE 6ae798b2 addressed). ONE protected change (lib/blob-authority.ts), chained AFTER S8-B30 from the bytes S8-F8 leaves expected for this file (B30 does not touch it); no addition; no write-count amendment. Every earlier amendment and the base manifest are unchanged.",
+  "candidate": "b15-15-cap095 on 6b4adac3",
+  "changes": {
+    "netlify/functions/lib/blob-authority.ts": {
+      "from": "1864a22e2549b821a0f8dfa18ed7546bd2bd433cb79242bae541d1364ccf3f3b",
+      "to": "95aef136013974509a5074e7e909b167f048bd525b7322a0a8a27fe4b5d06a03",
+      "reason": "Log-only: readRepairApproval's two first-read evidence_unavailable returns each write one redacted console.warn (closed enums and observed HTTP status numbers only); strongRead's unreadable result gains a module-private diag field that readAuthority strips. No export, read, retry, write, decision or response change."
+    }
+  },
+  "additions": {}
+}

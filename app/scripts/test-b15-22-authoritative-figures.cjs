@@ -38,7 +38,7 @@ const TMP = path.join(APP, '.tmp-b15-22-authoritative-test');
 const esbuild = require(path.join(APP, 'node_modules', '.pnpm', 'esbuild@0.25.12', 'node_modules', 'esbuild'));
 
 /** Literal check() call-site count in this file. */
-const FLOOR = 118;  // B15-30 callback cancellation: + S8-B30 (chained after S8-F8); Seller Workspace Part 2: + S3 Underwriting renders the estimator without the report-only prop; B15-26 end-buyer labels: + S8-B26 (chained after S8-B12); B15-05 F8 exported surface: + S8-F8 (chained after S8-RV); Pending verification: + S8-RV (chained after S8-RP); Not-asked repairs approval: + S8-RP (chained after S8-RA); Repairs approval: + S8-RA (chained after S8-INV104); B15-05 INV-104 forward port: + S8-INV104; Board 15 item 12 Mailers: + S8-B12; item 29 logout confirmation: + S8-LO; Board #15 integration r2: + S8a (the reviewed combined-integration delta); Release 15-B: + S8b (Release 15-A delta); Integration 15-C: + S8c (F5 R2 delta); B15-29 integration: + S8d (One Login delta); B15-29 P-1 timing: + S8f (S8e was within 101); probe gate site id: + S8g; B15-29 probe verification (A1a): + S8-PV; B15-29 G1 race-409 probe: + S8-RC; B15-29 activation: + S8h; B15-29 session-check concurrency: + S8-CC; B15-29 D19 reader errors: + S8-RD
+const FLOOR = 119;  // CAP-095 diagnostics: + S8-C95 (chained after S8-B30); B15-30 callback cancellation: + S8-B30 (chained after S8-F8); Seller Workspace Part 2: + S3 Underwriting renders the estimator without the report-only prop; B15-26 end-buyer labels: + S8-B26 (chained after S8-B12); B15-05 F8 exported surface: + S8-F8 (chained after S8-RV); Pending verification: + S8-RV (chained after S8-RP); Not-asked repairs approval: + S8-RP (chained after S8-RA); Repairs approval: + S8-RA (chained after S8-INV104); B15-05 INV-104 forward port: + S8-INV104; Board 15 item 12 Mailers: + S8-B12; item 29 logout confirmation: + S8-LO; Board #15 integration r2: + S8a (the reviewed combined-integration delta); Release 15-B: + S8b (Release 15-A delta); Integration 15-C: + S8c (F5 R2 delta); B15-29 integration: + S8d (One Login delta); B15-29 P-1 timing: + S8f (S8e was within 101); probe gate site id: + S8g; B15-29 probe verification (A1a): + S8-PV; B15-29 G1 race-409 probe: + S8-RC; B15-29 activation: + S8h; B15-29 session-check concurrency: + S8-CC; B15-29 D19 reader errors: + S8-RD
 /** S8h: the committed activation config steps, in order. H5 alone; the H7-only C3 commit pins ['H5', 'C3']. */
 const B29A_EXPECTED_STEPS = ['H5'];
 let checks = 0; let failures = 0;
@@ -692,6 +692,21 @@ check('S7 the label is backed by the resolver: Opportunity ARV first, Contact on
   check('S8-B30 the B15-30 callback-cancellation delta is exactly its two chained changes (write-note-guard.ts, production-write-scope.ts) and no addition',
     [Object.keys(B30.changes || {}).sort(), b30Problems],
     [['netlify/functions/lib/production-write-scope.ts', 'netlify/functions/lib/write-note-guard.ts'], []]);
+  /* S8-C95 -- CAP-095 / INV-115 redacted repair-approval diagnostics (Brad GO 2026-12-14). ONE change to
+     lib/blob-authority.ts (two log-only console.warn lines), chained AFTER S8-B30 from the bytes every earlier amendment
+     leaves expected; no addition; no write-count amendment. Listed, with its reason, in b15-22-cap095-diag-delta.json. */
+  const C95 = JSON.parse(fs.readFileSync(path.join(APP, 'scripts', 'fixtures', 'b15-22-cap095-diag-delta.json'), 'utf8'));
+  const c95Problems = [];
+  for (const [rel, c] of Object.entries(C95.changes || {})) {
+    if (!(rel in expected)) c95Problems.push(`not an expected protected file: ${rel}`);
+    else if (!c || c.from !== expected[rel] || typeof c.to !== 'string' || !/^[0-9a-f]{64}$/.test(c.to) || c.to === c.from) c95Problems.push(`not a reviewed change from the expected bytes: ${rel}`);
+    else expected[rel] = c.to;
+  }
+  if (Object.keys(C95.additions || {}).length) c95Problems.push('additions are not part of this delta');
+  if (C95.writeCountAmendments) c95Problems.push('write-count amendments are not part of this delta');
+  check('S8-C95 the CAP-095 diagnostics delta is exactly its one chained change (lib/blob-authority.ts) and no addition',
+    [Object.keys(C95.changes || {}).sort(), c95Problems],
+    [['netlify/functions/lib/blob-authority.ts'], []]);
   const drift = [];
   for (const rel of seen) { if (!(rel in expected)) drift.push(`added ${rel}`); else if (hashOf(rel) !== expected[rel]) drift.push(`changed ${rel}`); }
   for (const rel of Object.keys(expected)) if (!seen.includes(rel)) drift.push(`removed ${rel}`);
