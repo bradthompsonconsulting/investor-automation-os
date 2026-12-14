@@ -23,7 +23,7 @@ const ts = require('typescript');
 const APP = path.resolve(__dirname, '..');
 const FUNCTIONS = path.join(APP, 'netlify', 'functions');
 /** Literal count of check() executions below; never back-filled from a run. */
-const FLOOR = 24;
+const FLOOR = 30; // +6 CAP-095 (H1 x2, H2 x2, H3, H4)
 let checks = 0; let failures = 0;
 function check(name, ok, detail) {
   checks += 1; if (!ok) failures += 1;
@@ -76,8 +76,10 @@ function listen(handler) {
 const SIGNED_HOST = 'fake-netliblob.s3.us-east-2.amazonaws.com';
 async function main() {
   // authority Blobs fake: every authority record absent (404) -> the reader's "absent" branch, which reads the Opportunity
+  let blobMode = 'absent';   // CAP-095: 'sign500' makes the authority read unreadable (sign_failed)
   const B = await listen((req, res) => {
     const u = new URL(req.url, 'http://x');
+    if (blobMode === 'sign500' && u.pathname.startsWith('/api/v1/blobs/')) { res.writeHead(500); return res.end('SENTINEL-CAP095-blob'); }
     if (u.pathname.startsWith('/api/v1/blobs/')) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ url: `https://${SIGNED_HOST}/signed/x` })); }
     res.writeHead(404); return res.end();
   });
@@ -85,6 +87,7 @@ async function main() {
   const G = await listen((req, res) => {
     const u = new URL(req.url, 'http://x'); ghlLog.push({ method: req.method, path: u.pathname, auth: req.headers.authorization || null, budgetReservedAtArrival: reservedNow() });
     if (ghlMode === 'redirect') { res.writeHead(302, { location: 'https://services.leadconnectorhq.com/elsewhere' }); return res.end(); }
+    if (ghlMode === 'err500opp') { res.writeHead(500, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ opportunity: { id: 'oppSynthetic001', contactId: 'conSynthetic001', customFields: [{ id: 'x', fieldValue: 'SENTINEL-CAP095-ghl' }] } })); }
     res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ opportunity: { id: 'oppSynthetic001', contactId: 'conSynthetic001', customFields: [] } }));
   });
   const realFetch = globalThis.fetch; const fetchCalls = []; let ghlNetworkFail = false;
@@ -109,7 +112,9 @@ async function main() {
   const enable = (ceiling, budgetId = 'status-meter') => { testCfg.supplementalReadBudget = { enabled: cfgMod.SUPPLEMENTAL_READ_BUDGET_ENABLED, budgetId, ceiling }; };
   const rec = (budgetId = 'status-meter') => budgetData.get(lib.readBudgetKey(SCOPE, budgetId)) ?? null;
   function reservedNow() { const r = rec(); return r ? r.reserved : 0; }
-  const reset = () => { budgetData.clear(); budgetEtags.clear(); budgetOps = 0; faults = { writeThrow: 0 }; ghlLog.length = 0; fetchCalls.length = 0; ghlMode = 'ok'; ghlNetworkFail = false; testCfg.supplementalReadBudget = { ...COMMITTED }; };
+  const reset = () => { budgetData.clear(); budgetEtags.clear(); budgetOps = 0; faults = { writeThrow: 0 }; ghlLog.length = 0; fetchCalls.length = 0; ghlMode = 'ok'; ghlNetworkFail = false; blobMode = 'absent'; testCfg.supplementalReadBudget = { ...COMMITTED }; };
+  /** CAP-095: run the REAL handler with console.warn captured (restored in finally). */
+  const withWarns = async (fn) => { const warns = []; const orig = console.warn; console.warn = (...a) => warns.push(a); try { return { r: await fn(), warns }; } finally { console.warn = orig; } };
   const body = (r) => { try { return JSON.parse(r.body); } catch { return null; } };
 
   try {
@@ -156,6 +161,32 @@ async function main() {
     // M8 Production / non-Test: the reader never meters outside Test (and status is not active there)
     reset(); enable(5); process.env.IAOS_ENV = 'production'; r = await status(ev()); process.env.IAOS_ENV = 'test';
     check('M8 Production: status is not active (404) before any read or reservation', r.statusCode === 404 && ghlLog.length === 0 && budgetOps === 0, { s: r.statusCode });
+
+    // H: CAP-095 (INV-115; Bones 02 REVISE 6ae798b2) -- the REAL status handler on both logged branches: the response Brad
+    // sees is byte-for-byte the existing one (status, body, headers), and the diagnostic stays in the function log.
+    {
+      const UNAVAILABLE = '{"kind":"not_verified","reason":"evidence_unavailable","text":"Repair approval could not be verified","total":null}';
+      const HEADERS = '{"Content-Type":"application/json","Cache-Control":"no-store"}';
+      const PREFIX = '[repair-approval-reader] evidence_unavailable';
+      const clean = (w) => w.every((a) => !a.map(String).join(' ').includes('SENTINEL') && !a.map(String).join(' ').includes('oppSynthetic001') && !a.map(String).join(' ').includes('Synthetic'));
+      reset(); blobMode = 'sign500'; let x = await withWarns(() => status(ev()));
+      check('H1 handler, authority unreadable: 200, exact body and headers; no GHL request',
+        x.r.statusCode === 200 && x.r.body === UNAVAILABLE && JSON.stringify(x.r.headers) === HEADERS && ghlLog.length === 0, { s: x.r.statusCode, b: x.r.body, h: x.r.headers, g: ghlLog.length });
+      check('H1 handler, authority unreadable: exactly one diagnostic warn, exact arguments, no sentinel or id',
+        x.warns.length === 1 && x.warns[0].length === 2 && x.warns[0][0] === PREFIX && x.warns[0][1] === '{"branch":"authority_unreadable","authorityReason":"sign_failed","signStatus":500,"blobStatus":null,"readFailedCause":null}' && clean(x.warns), x.warns);
+      reset(); ghlMode = 'err500opp'; x = await withWarns(() => status(ev()));
+      check('H2 handler, absent + Opportunity 500 carrying a valid opportunity: 200, exact body and headers; one GHL request',
+        x.r.statusCode === 200 && x.r.body === UNAVAILABLE && JSON.stringify(x.r.headers) === HEADERS && ghlLog.length === 1, { s: x.r.statusCode, b: x.r.body, h: x.r.headers, g: ghlLog.length });
+      check('H2 handler: exactly one diagnostic warn, exact arguments (status 500 reported apart from the body), no sentinel or id',
+        x.warns.length === 1 && x.warns[0].length === 2 && x.warns[0][0] === PREFIX && x.warns[0][1] === '{"branch":"opportunity_unusable","authority":"absent","ghlStatus":500,"ghlBody":"opportunity_object_present"}' && clean(x.warns), x.warns);
+      reset(); enable(1); await withWarns(() => status(ev())); x = await withWarns(() => status(ev()));
+      const rb = body(x.r);
+      check('H3 budget refusal stays the existing 503 (supplemental_read_exhausted, not_sent), no diagnostic field in the response; the reader line logs only "no HTTP status" (ghlStatus null)',
+        x.r.statusCode === 503 && rb?.code === 'supplemental_read_exhausted' && rb?.outcome === 'not_sent' && !['branch', 'ghlStatus', 'ghlBody', 'authority', 'authorityReason'].some((k) => rb && k in rb)
+        && x.warns.length === 1 && x.warns[0][1] === '{"branch":"opportunity_unusable","authority":"absent","ghlStatus":null,"ghlBody":"body_null_or_unavailable"}', { s: x.r.statusCode, b: rb, w: x.warns });
+      reset(); x = await withWarns(() => status(ev()));
+      check('H4 handler, usable opportunity (kind none): no diagnostic warn', x.r.statusCode === 200 && body(x.r)?.kind === 'none' && x.warns.length === 0, { s: x.r.statusCode, w: x.warns });
+    }
 
     // static: the seam and the save path
     const src = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');   // checkouts may be CRLF

@@ -27,7 +27,7 @@ const path = require('node:path');
 const APP = path.resolve(__dirname, '..');
 const TMP = path.join(APP, '.tmp-repair-completion-test');
 /** Literal count of check() executions below (loops expanded by hand); never back-filled from a run. */
-const FLOOR = 162; // +21 CAP-095 (U1 x6, U2 x9, U3 x4, U4, U5); // +1 R3-M1 (Bones R3 ACCEPT); // +6 B29 omitted customFields (B29a, B29b, B29c x2, B29d, B29e); 116 at 566001c; -10 N1-N4 (list contract retired); +28 r5.1 (G1 x2, A8b, A11 +9, A11m x4, A11 reader, B21b, P1/P1b/P2/P3 x2, G2 x2, G1b, G3 x2)
+const FLOOR = 167; // +26 CAP-095 (U1 x6, U2 x12, U3 x6, U4, U5); // +1 R3-M1 (Bones R3 ACCEPT); // +6 B29 omitted customFields (B29a, B29b, B29c x2, B29d, B29e); 116 at 566001c; -10 N1-N4 (list contract retired); +28 r5.1 (G1 x2, A8b, A11 +9, A11m x4, A11 reader, B21b, P1/P1b/P2/P3 x2, G2 x2, G1b, G3 x2)
 let checks = 0;
 let failures = 0;
 function check(name, ok, detail) {
@@ -102,7 +102,7 @@ function startBlobs() {
       if (rule) rules = rules.filter((r) => r !== rule);
       log.push({ stage, method });
       /* CAP-095: scripted sign / blob-GET failures for the reader's redacted diagnostic line (test-only). */
-      if (rule && rule.status && (isSign || method === 'GET')) { res.writeHead(rule.status); return res.end(); }
+      if (rule && rule.status && (isSign || method === 'GET')) { res.writeHead(rule.status); return res.end(rule.body === undefined ? '' : String(rule.body)); }
       if (rule && rule.reset && (isSign || method === 'GET')) return req.socket.destroy();
       if (isSign) {
         const rest = decodeURIComponent(url.pathname.slice('/api/v1/blobs/'.length)).split('/');
@@ -205,7 +205,8 @@ function startGhl() {
       }
       if (kind === 'oppGet') {
         if (rule && rule.reset) return req.socket.destroy();
-        if (rule && rule.status) return send(rule.status, {});
+        if (rule && rule.truncate) { res.writeHead(200, { 'content-type': 'application/json', 'content-length': '4096' }); res.write('{"opportunity":{"id"'); return setTimeout(() => req.socket.destroy(), 20); } // CAP-095: headers, then the body fails
+        if (rule && rule.status) return send(rule.status, rule.body === undefined ? {} : rule.body);
         if (rule && rule.malformed) return send(200, '{not json');
         if (rule && rule.raw !== undefined) return send(200, rule.raw); // CAP-095: a verbatim 200 body
         const o = opps.get(p[1]);
@@ -916,79 +917,115 @@ async function main() {
       check('G3 static: the module issues only opportunity GETs (verify pass, reader, Check again) and one note-by-id GET shape; no notes-list read or text search for E',
         gets.length === 4 && gets.filter((g) => g.endsWith('/notes/${encodeURIComponent(noteId)}')).length === 1 && gets.every((g) => !/\/notes$/.test(g)) && noSearch && !('notesForOperation' in EV) && !('notesListComplete' in EV), { gets, noSearch });
     }
-    // ===================== U: CAP-095 redacted evidence_unavailable diagnostics (INV-115) ===
-    /* The reader's two first-read evidence_unavailable returns each write ONE fixed-shape console.warn line (closed labels
-       and observed HTTP status numbers only); the result itself is unchanged. Every other path writes nothing. */
+    // ===================== U: CAP-095 redacted evidence_unavailable diagnostics (INV-115; Bones 02 REVISE 6ae798b2) ===
+    /* The reader's two first-read evidence_unavailable returns each write ONE console.warn: exactly two arguments, the fixed
+       prefix and a JSON object with an exact key set (closed enums + observed HTTP status numbers). The result is unchanged,
+       every request count is exact (no write, no retry), and every other outcome writes nothing. Sensitive sentinels are
+       planted in the fake bodies; none may reach a line. */
     {
       const UNAVAILABLE = '{"kind":"not_verified","reason":"evidence_unavailable","text":"Repair approval could not be verified","total":null}';
-      const PREFIX = '[repair-approval-reader] evidence_unavailable ';
-      const captured = [];
-      const capture = async (fn) => { const lines = []; const orig = console.warn; console.warn = (...a) => lines.push(a.map(String).join(' ')); try { const r = await fn(); captured.push(...lines); return { r, lines }; } finally { console.warn = orig; } };
-      const oppGets = () => ghl.log.filter((e) => e.kind === 'oppGet').length;
-      const secrets = [];
-      const readFx = async (fx, setup) => { secrets.push(fx.opportunityId, fx.contactId, fx.scope, M.authorityKey(fx.scope)); if (setup) setup(); const g0 = oppGets(); const out = await capture(() => M.readRepairApproval(client, transport, fx.scope, fx.opportunityId)); return { ...out, gets: oppGets() - g0 }; };
-      const line = (o) => PREFIX + JSON.stringify(o);
-      const U = (sign, blob, cause, reason) => line({ branch: 'authority_unreadable', authorityReason: reason, signStatus: sign, blobStatus: blob, readFailedCause: cause });
-      const G = (authority, status, outcome) => line({ branch: 'opportunity_unusable', authority, ghlStatus: status, ghlOutcome: outcome });
+      const PREFIX = '[repair-approval-reader] evidence_unavailable';
+      const SENT = 'SENTINEL-CAP095-7f3a';
+      const calls = [];   // every console.warn argument list captured in this section
+      const capture = async (fn) => { const mine = []; const orig = console.warn; console.warn = (...a) => { mine.push(a); calls.push(a); }; try { const r = await fn(); return { r, warns: mine }; } finally { console.warn = orig; } };
+      const counts = () => ({ sign: blobs.log.filter((e) => e.stage === 'sign').length, blobGet: blobs.log.filter((e) => e.stage === 'blob' && e.method === 'GET').length,
+        blobWrite: blobs.log.filter((e) => e.stage === 'blob' && e.method !== 'GET').length, ghl: ghl.log.length, oppGet: ghl.log.filter((e) => e.kind === 'oppGet').length,
+        ghlWrite: ghl.log.filter((e) => e.kind === 'notePost' || e.kind === 'oppPut').length });
+      const delta = (a, b) => Object.fromEntries(Object.keys(a).map((k) => [k, b[k] - a[k]]));
+      const ids = [];
+      const read = async (fx, setup, cl = client) => { ids.push(fx.opportunityId, fx.contactId, fx.scope, M.authorityKey(fx.scope)); if (setup) setup(); const c0 = counts(); const out = await capture(() => M.readRepairApproval(cl, transport, fx.scope, fx.opportunityId)); return { ...out, d: delta(c0, counts()) }; };
+      const UNREAD_KEYS = 'authorityReason,blobStatus,branch,readFailedCause,signStatus';
+      const GHL_KEYS = 'authority,branch,ghlBody,ghlStatus';
+      const isStatus = (v) => v === null || (Number.isInteger(v) && v >= 0 && v <= 599);
+      /** exactly one warn, exactly two string args, the fixed prefix, an exact key set and exactly the expected values */
+      const oneLine = (warns, expected) => {
+        if (warns.length !== 1) return false; const a = warns[0];
+        if (a.length !== 2 || a[0] !== PREFIX || typeof a[1] !== 'string') return false;
+        let o; try { o = JSON.parse(a[1]); } catch { return false; }
+        const keys = Object.keys(o).sort().join(',');
+        if (keys !== Object.keys(expected).sort().join(',')) return false;
+        return Object.keys(expected).every((k) => o[k] === expected[k]);
+      };
+      const U = (signStatus, blobStatus, readFailedCause, authorityReason) => ({ branch: 'authority_unreadable', authorityReason, signStatus, blobStatus, readFailedCause });
+      const G = (authority, ghlStatus, ghlBody) => ({ branch: 'opportunity_unusable', authority, ghlStatus, ghlBody });
+      const NO_IO_AFTER_UNREADABLE = (d) => d.sign === 1 && d.blobWrite === 0 && d.ghl === 0;
+      const ONE_OPP_GET = (d) => d.sign === 1 && d.blobGet <= 1 && d.blobWrite === 0 && d.ghl === 1 && d.oppGet === 1 && d.ghlWrite === 0;
 
-      // U1: the authority record is unreadable -> one authority_unreadable line, NO GHL read, the same response.
-      for (const [label, rule, expected] of [
-        ['sign 500', { stage: 'sign', status: 500 }, U(500, null, null, 'sign_failed')],
-        ['sign connection reset', { stage: 'sign', reset: true }, U(null, null, null, 'sign_failed')],
-        ['blob GET 500', { stage: 'blob', method: 'GET', status: 500 }, U(200, 500, 'blob_status', 'read_failed')],
-        ['blob GET connection reset', { stage: 'blob', method: 'GET', reset: true }, U(200, null, 'no_http_status', 'read_failed')],
-        ['blob GET 200 without an ETag', { stage: 'blob', method: 'GET', noEtag: true }, U(200, 200, 'no_etag', 'read_failed')],
+      // U1: the authority record is unreadable -> one authority_unreadable line; ONE sign, at most one blob GET, NO GHL request, no write.
+      for (const [label, rule, expected, blobGets] of [
+        ['sign 500 (sentinel body)', { stage: 'sign', status: 500, body: SENT }, U(500, null, null, 'sign_failed'), 0],
+        ['sign connection reset', { stage: 'sign', reset: true }, U(null, null, null, 'sign_failed'), 0],
+        ['blob GET 500 (sentinel body)', { stage: 'blob', method: 'GET', status: 500, body: SENT }, U(200, 500, 'blob_status_not_200', 'read_failed'), 1],
+        ['blob GET connection reset', { stage: 'blob', method: 'GET', reset: true }, U(200, null, 'no_http_status', 'read_failed'), 1],
+        ['blob GET 200 without an ETag', { stage: 'blob', method: 'GET', noEtag: true }, U(200, 200, 'no_etag', 'read_failed'), 1],
       ]) {
         const fx = fixture(); await admit(fx);
-        const { r, lines, gets } = await readFx(fx, () => blobs.script([rule]));
-        check(`U1 ${label} -> exactly one authority_unreadable line, no GHL read, response unchanged`, JSON.stringify(r) === UNAVAILABLE && lines.length === 1 && lines[0] === expected && gets === 0, { r, lines, gets, expected });
+        const { r, warns, d } = await read(fx, () => blobs.script([rule]));
+        check(`U1 ${label} -> one exact authority_unreadable line; response unchanged; 1 sign, ${blobGets} blob GET, 0 GHL, 0 writes`, JSON.stringify(r) === UNAVAILABLE && oneLine(warns, expected) && NO_IO_AFTER_UNREADABLE(d) && d.blobGet === blobGets, { r, warns, d, expected });
       }
       { const fx = fixture();
-        const { r, lines, gets } = await readFx(fx, () => blobs.store.set(keyOf(fx.scope), { text: '{not an authority record', etag: '"blob-u-invalid"' }));
-        check('U1 stored text unparseable -> invalid_value line, no GHL read, response unchanged', JSON.stringify(r) === UNAVAILABLE && lines.length === 1 && lines[0] === U(200, 200, null, 'invalid_value') && gets === 0, { r, lines, gets });
+        const { r, warns, d } = await read(fx, () => blobs.store.set(keyOf(fx.scope), { text: `{"${SENT}":true}`, etag: '"blob-u-invalid"' }));
+        check('U1 stored text not an authority record (sentinel inside) -> invalid_value; response unchanged; 1 sign, 1 blob GET, 0 GHL, 0 writes', JSON.stringify(r) === UNAVAILABLE && oneLine(warns, U(200, 200, null, 'invalid_value')) && NO_IO_AFTER_UNREADABLE(d) && d.blobGet === 1, { r, warns, d });
         blobs.store.delete(keyOf(fx.scope)); }
 
-      // U2: authority absent -> the opportunity reply is unusable -> one opportunity_unusable line, the same response.
+      // U2: authority absent / IDLE, the opportunity reply unusable -> one opportunity_unusable line: the observed status and,
+      // separately, what the parsed body held. Exactly one Opportunity GET (no retry), no write.
+      const OPP_WITH_SENT = { opportunity: { id: 'x', contactId: 'y', customFields: [{ id: FIELDS.repairEstimate, fieldValue: SENT }] } };
       for (const [label, rule, expected] of [
-        ['opportunity GET 500', { kind: 'oppGet', status: 500 }, G('absent', 500, 'http_status_not_200')],
-        ['opportunity GET 401', { kind: 'oppGet', status: 401 }, G('absent', 401, 'http_status_not_200')],
-        ['opportunity GET connection reset (no HTTP status; not called a timeout)', { kind: 'oppGet', reset: true }, G('absent', null, 'no_http_status')],
-        ['opportunity GET 200 malformed JSON', { kind: 'oppGet', malformed: true }, G('absent', 200, 'body_null_or_unparsed')],
-        ['opportunity GET 200 body null', { kind: 'oppGet', raw: 'null' }, G('absent', 200, 'body_null_or_unparsed')],
-        ['opportunity GET 200 body an array', { kind: 'oppGet', raw: '[1]' }, G('absent', 200, 'body_not_object')],
-        ['opportunity GET 200 without an opportunity object', { kind: 'oppGet', raw: '{"opportunity":"x"}' }, G('absent', 200, 'no_opportunity_object')],
+        ['500 with an error body (sentinel)', { kind: 'oppGet', status: 500, body: { message: SENT } }, G('absent', 500, 'opportunity_not_plain_object')],
+        ['500 WITH a valid opportunity object (status, not body, makes it unusable)', { kind: 'oppGet', status: 500, body: OPP_WITH_SENT }, G('absent', 500, 'opportunity_object_present')],
+        ['401', { kind: 'oppGet', status: 401 }, G('absent', 401, 'opportunity_not_plain_object')],
+        ['302 not followed (manual redirect keeps its status)', { kind: 'oppGet', redirectTo: 'http://127.0.0.1:9/elsewhere' }, G('absent', 302, 'body_null_or_unavailable')],
+        ['connection reset (no HTTP status; no cause claimed)', { kind: 'oppGet', reset: true }, G('absent', null, 'body_null_or_unavailable')],
+        ['200 headers then the body fails', { kind: 'oppGet', truncate: true }, G('absent', 200, 'body_null_or_unavailable')],
+        ['200 malformed JSON', { kind: 'oppGet', malformed: true }, G('absent', 200, 'body_null_or_unavailable')],
+        ['200 valid JSON null', { kind: 'oppGet', raw: 'null' }, G('absent', 200, 'body_null_or_unavailable')],
+        ['200 body an array', { kind: 'oppGet', raw: `["${SENT}"]` }, G('absent', 200, 'body_not_plain_object')],
+        ['200 opportunity not an object (sentinel)', { kind: 'oppGet', raw: `{"opportunity":"${SENT}"}` }, G('absent', 200, 'opportunity_not_plain_object')],
       ]) {
         const fx = fixture();
-        const { r, lines, gets } = await readFx(fx, () => ghl.script([rule]));
-        check(`U2 absent + ${label} -> exactly one opportunity_unusable line, one GHL read, response unchanged`, JSON.stringify(r) === UNAVAILABLE && lines.length === 1 && lines[0] === expected && gets === 1, { r, lines, gets, expected });
+        const { r, warns, d } = await read(fx, () => ghl.script([rule]));
+        check(`U2 absent + Opportunity GET ${label} -> one exact opportunity_unusable line; response unchanged; exactly 1 Opportunity GET, 0 writes`, JSON.stringify(r) === UNAVAILABLE && oneLine(warns, expected) && ONE_OPP_GET(d), { r, warns, d, expected });
       }
       { const fx = fixture(); ghl.opps.delete(fx.opportunityId);
-        const { r, lines } = await readFx(fx);
-        check('U2 absent + opportunity GET 404 -> http_status_not_200 with status 404', JSON.stringify(r) === UNAVAILABLE && lines.length === 1 && lines[0] === G('absent', 404, 'http_status_not_200'), { r, lines }); }
+        const { r, warns, d } = await read(fx);
+        check('U2 absent + Opportunity GET 404 -> status 404 reported; response unchanged; 1 GET, 0 writes', JSON.stringify(r) === UNAVAILABLE && oneLine(warns, G('absent', 404, 'opportunity_not_plain_object')) && ONE_OPP_GET(d), { r, warns, d }); }
       { const fx = fixture(); const a = await admit(fx); const ab = await M.abandonUndispatched(a.admission);
-        const { r, lines } = await readFx(fx, () => ghl.script([{ kind: 'oppGet', status: 503 }]));
-        check('U2 IDLE + opportunity GET 503 -> authority IDLE, status 503', ab.kind === 'released' && stored(fx.scope).state === 'IDLE' && JSON.stringify(r) === UNAVAILABLE && lines.length === 1 && lines[0] === G('IDLE', 503, 'http_status_not_200'), { ab, r, lines }); }
+        const { r, warns, d } = await read(fx, () => ghl.script([{ kind: 'oppGet', status: 503 }]));
+        check('U2 IDLE + Opportunity GET 503 -> authority IDLE; response unchanged; 1 GET, 0 writes', ab.kind === 'released' && stored(fx.scope).state === 'IDLE' && JSON.stringify(r) === UNAVAILABLE && oneLine(warns, G('IDLE', 503, 'opportunity_not_plain_object')) && ONE_OPP_GET(d), { ab, r, warns, d }); }
 
-      // U3: every other reader outcome writes nothing.
+      // U3: every other outcome returns its own result and writes nothing.
       { const fx = fixture();
-        const { r, lines } = await readFx(fx);
-        check('U3 absent + usable opportunity with no estimate -> none, no line', r.kind === 'none' && lines.length === 0, { r, lines }); }
+        const { r, warns, d } = await read(fx);
+        check('U3 absent + usable opportunity, no estimate -> none; no line; 1 GET, 0 writes', r.kind === 'none' && warns.length === 0 && ONE_OPP_GET(d), { r, warns, d }); }
       { const fx = fixture(18500, { customFields: [{ id: FIELDS.repairEstimate, fieldValue: 18500 }] });
-        const { r, lines } = await readFx(fx);
-        check('U3 absent + estimate only -> no_recorded_approval, no line', r.kind === 'not_verified' && r.reason === 'no_recorded_approval' && lines.length === 0, { r, lines }); }
-      { const fx = fixture(); const a = await toFieldsDefinite(fx); const v = await M.verifyRepairTarget(a.admission, fx.payload); const c = await M.closeVerified(v.token);
-        const ok = await readFx(fx);
-        const bad = await readFx(fx, () => ghl.script([{ kind: 'oppGet', status: 500 }]));
-        check('U3 COMPLETED -> checked writes no line; COMPLETED + opportunity 500 -> evidence_unavailable WITH its total and no line (only the two first-read returns log)',
-          c.kind === 'committed' && ok.r.kind === 'checked' && ok.lines.length === 0 && bad.r.kind === 'not_verified' && bad.r.reason === 'evidence_unavailable' && bad.r.total === 18500 && bad.lines.length === 0, { ok, bad }); }
+        const { r, warns } = await read(fx);
+        check('U3 absent + estimate only -> no_recorded_approval with its total; no line', r.kind === 'not_verified' && r.reason === 'no_recorded_approval' && r.total === 18500 && warns.length === 0, { r, warns }); }
       { const fx = fixture(); await admit(fx);
-        const { r, lines } = await readFx(fx);
-        check('U3 a still-owned ADMITTED record -> saving, no line', r.kind === 'saving' && lines.length === 0, { r, lines }); }
+        const { r, warns } = await read(fx);
+        check('U3 still-owned ADMITTED -> saving; no line', r.kind === 'saving' && warns.length === 0, { r, warns }); }
+      { const fx = fixture(); await admit(fx);
+        const { r, warns } = await read(fx, null, expiredReader());
+        check('U3 expired ADMITTED -> needs_review; no line', r.kind === 'needs_review' && warns.length === 0, { r, warns }); }
+      { const fx = fixture(); const a = await admit(fx); await M.dispatchNote(a.admission, transport, fx.payload); await M.recordNote(a.admission);
+        const { r, warns } = await read(fx, null, expiredReader());
+        check('U3 expired NOTED -> pending_verification; no line', stored(fx.scope).state === 'NOTED' && r.kind === 'pending_verification' && warns.length === 0, { r, warns, s: stored(fx.scope).state }); }
+      { const fx = fixture(); const a = await toFieldsDefinite(fx); const v = await M.verifyRepairTarget(a.admission, fx.payload); const c = await M.closeVerified(v.token);
+        const ok = await read(fx);
+        const opp500 = await read(fx, () => ghl.script([{ kind: 'oppGet', status: 500 }]));
+        const note404 = await read(fx, () => ghl.script([{ kind: 'noteGet', hide: true }]));
+        check('U3 COMPLETED -> checked, no line; COMPLETED + Opportunity 500 and COMPLETED + note 404 -> evidence_unavailable WITH the total and no line; 0 writes',
+          c.kind === 'committed' && ok.r.kind === 'checked' && ok.warns.length === 0
+          && [opp500, note404].every((x) => x.r.kind === 'not_verified' && x.r.reason === 'evidence_unavailable' && x.r.total === 18500 && x.warns.length === 0 && x.d.blobWrite === 0 && x.d.ghlWrite === 0), { ok, opp500, note404 }); }
 
-      // U4: shape and redaction of everything this section captured.
-      const shape = /^\[repair-approval-reader\] evidence_unavailable \{"branch":"(authority_unreadable","authorityReason":"(sign_failed|read_failed|invalid_value)","signStatus":(\d{3}|null),"blobStatus":(\d{3}|null),"readFailedCause":("[a-z_]+"|null)|opportunity_unusable","authority":"(absent|IDLE)","ghlStatus":(\d{1,3}|null),"ghlOutcome":"[a-z_0-9]+")\}$/;
-      const leaked = captured.filter((l) => [SITE, TOKEN, '18500', 'synthetic', ...secrets].some((x) => x && l.includes(String(x))));
-      check('U4 every captured line has the fixed shape (closed labels + status numbers) and carries no id, scope, key, site, token or amount', captured.length === 15 && captured.every((l) => shape.test(l)) && leaked.length === 0, { n: captured.length, bad: captured.filter((l) => !shape.test(l)), leaked });
+      // U4: every captured argument list has the exact shape; no id, scope, key, site, token, amount or sentinel anywhere.
+      const shapeOk = (a) => { if (a.length !== 2 || a[0] !== PREFIX) return false; let o; try { o = JSON.parse(a[1]); } catch { return false; }
+        if (o.branch === 'authority_unreadable') return Object.keys(o).sort().join(',') === UNREAD_KEYS && ['sign_failed', 'read_failed', 'invalid_value'].includes(o.authorityReason) && isStatus(o.signStatus) && isStatus(o.blobStatus) && [null, 'no_http_status', 'blob_status_not_200', 'threw', 'no_body', 'no_etag'].includes(o.readFailedCause);
+        if (o.branch === 'opportunity_unusable') return Object.keys(o).sort().join(',') === GHL_KEYS && ['absent', 'IDLE'].includes(o.authority) && isStatus(o.ghlStatus) && ['body_null_or_unavailable', 'body_not_plain_object', 'opportunity_not_plain_object', 'opportunity_object_present'].includes(o.ghlBody);
+        return false; };
+      const text = calls.map((a) => a.map(String).join(' '));
+      const leaked = text.filter((l) => [SITE, TOKEN, SENT, '18500', 'synthetic', 'Bearer', ...ids].some((x) => x && l.includes(String(x))));
+      check('U4 all 18 captured warn calls have the exact two-argument shape, exact keys and enum/status values; none carries an id, scope, key, site, token, amount or planted sentinel', calls.length === 18 && calls.every(shapeOk) && leaked.length === 0, { n: calls.length, bad: text.filter((_, i) => !shapeOk(calls[i])), leaked });
 
       // U5: the exported readAuthority keeps its exact unreadable shape (the diagnostic detail stays module-private).
       { const fx = fixture(); blobs.script([{ stage: 'blob', method: 'GET', status: 500 }]);

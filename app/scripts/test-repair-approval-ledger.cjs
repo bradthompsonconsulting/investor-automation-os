@@ -134,7 +134,25 @@ const state = (o) => L.repairApprovalState({ opportunityId: 'opp-1', contactId: 
   check('S the stale-check reader: $0 is a value, empty is blank, duplicates and garbage are unreadable (never picked)', JSON.stringify(k) === JSON.stringify(want), { k, want });
 }
 
-const FLOOR = 14;
+// C095: CAP-095 (INV-115; Bones 02 REVISE 6ae798b2). The exact evidence_unavailable body the status handler returns on BOTH
+// logged branches still holds the deal at pending/unverifiable -- never approved, never legacy_contact -- with a legacy
+// $40,000 contact seed, a blank or a populated deal total, and an otherwise valid same-deal confirmation on file. The
+// controls (authority inactive) show the same inputs DO approve, so the precedence -- not bad inputs -- is what holds.
+{
+  const O = 'opp-c095'; const C = 'con-c095';
+  const body = JSON.parse('{"kind":"not_verified","reason":"evidence_unavailable","text":"Repair approval could not be verified","total":null}');
+  const verdict = L.repairAuthorityVerdict(body);
+  check('C095 the evidence_unavailable response is an UNVERIFIED verdict (not clear, not checked)', verdict.kind === 'unverified', verdict);
+  const notes = [ledger(O, 40000, '2026-12-14T15:00:00.000Z')];
+  const st = (oppRepairs, authority) => L.repairApprovalState({ opportunityId: O, contactId: C, oppRepairs, seedRepairs: 40000, notes, ...(authority ? { authority } : {}) });
+  const blank = st(null, verdict); const populated = st(40000, verdict);
+  check('C095 blank deal total + legacy $40,000 seed + evidence_unavailable -> pending/unverifiable (never legacy_contact)', blank.kind === 'pending' && blank.stage === 'unverifiable' && blank.amount === null, blank);
+  check('C095 populated $40,000 deal total + a valid same-deal confirmation + evidence_unavailable -> pending/unverifiable (never approved)', populated.kind === 'pending' && populated.stage === 'unverifiable' && populated.amount === 40000, populated);
+  const cBlank = st(null); const cPop = st(40000);
+  check('C095 controls: the SAME inputs with the authority inactive approve (legacy_contact; ledger), so only the precedence holds them', cBlank.kind === 'approved' && cBlank.source === 'legacy_contact' && cPop.kind === 'approved' && cPop.source !== 'legacy_contact', { cBlank, cPop });
+}
+
+const FLOOR = 18; // +4 C095 (CAP-095)
 console.log(`\nRepairs approval ledger: ${checks - failures}/${checks} checks passed`);
 if (checks < FLOOR) { console.log(`FAIL  only ${checks} checks ran (floor ${FLOOR})`); process.exit(1); }
 process.exit(failures === 0 ? 0 : 1);

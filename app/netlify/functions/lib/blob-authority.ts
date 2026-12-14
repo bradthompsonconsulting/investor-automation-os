@@ -319,7 +319,7 @@ type ReadResult =
 /* CAP-095 (INV-115): what strongRead itself observed when it classified a read unreadable. Module-private; used only
    by readRepairApproval's redacted diagnostic line and stripped from readAuthority's exported result. Statuses are the
    HTTP statuses of the single sign / blob attempts the classifier used (null = no attempt recorded, or no HTTP status). */
-type ReadDiag = { signStatus: number | null; blobStatus: number | null; readFailedCause: "no_http_status" | "blob_status" | "threw" | "no_body" | "no_etag" | null };
+type ReadDiag = { signStatus: number | null; blobStatus: number | null; readFailedCause: "no_http_status" | "blob_status_not_200" | "threw" | "no_body" | "no_etag" | null };
 
 async function strongRead(cfg: ClientConfig, key: string, limitAt: number = readLimit(cfg, 0)): Promise<ReadResult> {
   const rec = recorder(cfg, limitAt);
@@ -335,7 +335,7 @@ async function strongRead(cfg: ClientConfig, key: string, limitAt: number = read
   if (!sign || sign.status !== 200 || !blob) return { kind: "unreadable", reason: "sign_failed", diag: diag() };
   if (blob.status === 404 && !threw && got === null) return { kind: "absent" };
   if (blob.status !== 200 || threw || !got || typeof got.data !== "string" || !got.etag)
-    return { kind: "unreadable", reason: "read_failed", diag: diag(blob.status === null ? "no_http_status" : blob.status !== 200 ? "blob_status" : threw ? "threw" : !got || typeof got.data !== "string" ? "no_body" : "no_etag") };
+    return { kind: "unreadable", reason: "read_failed", diag: diag(blob.status === null ? "no_http_status" : blob.status !== 200 ? "blob_status_not_200" : threw ? "threw" : !got || typeof got.data !== "string" ? "no_body" : "no_etag") };
   const value = parseAuthorityText(got.data);
   if (!value) return { kind: "unreadable", reason: "invalid_value", diag: diag() };
   return { kind: "present", text: got.data, etag: got.etag, value };
@@ -1248,18 +1248,22 @@ function parseCompletion(c: Record<string, unknown>): Observed | null {
    evidence_unavailable returns, so a hosted function log can tell an unreadable authority record from an unusable
    GHL opportunity reply. Log-only: no read, retry, write or result changes. Fields are fixed: closed labels and
    observed HTTP status numbers only. Never an id, key, scope, site, token, body, field value, amount or error text.
-   A null status means no HTTP status was observed; it cannot tell a timeout from an abort or a network failure. */
+   Only what the transport retains is reported (Bones 02 REVISE 6ae798b2): the HTTP status as observed, and SEPARATELY
+   what the parsed body held. ghlCall maps a JSON parse failure, a body-read failure and a valid JSON null all to
+   json:null, and keeps any status it received, so neither field names a transport cause: a null status (no HTTP
+   status observed) cannot tell a timeout from an abort, a network failure or a refused dispatch; 0 is an
+   opaqueredirect; a manual redirect keeps its 3xx. Statuses are those of the first non-suppressed attempts. */
 type EvidenceUnavailableLine =
   | { branch: "authority_unreadable"; authorityReason: string; signStatus: number | null; blobStatus: number | null; readFailedCause: ReadDiag["readFailedCause"] }
   | { branch: "opportunity_unusable"; authority: "absent" | "IDLE"; ghlStatus: number | null;
-      ghlOutcome: "no_http_status" | "http_status_not_200" | "body_null_or_unparsed" | "body_not_object" | "no_opportunity_object" };
+      ghlBody: "body_null_or_unavailable" | "body_not_plain_object" | "opportunity_not_plain_object" | "opportunity_object_present" };
 const AUTHORITY_REASONS = new Set(["sign_failed", "read_failed", "invalid_value"]);
 function logEvidenceUnavailable(line: EvidenceUnavailableLine): void {
   const status = (n: number | null) => (typeof n === "number" && Number.isInteger(n) ? n : null);
   const out = line.branch === "authority_unreadable"
     ? { branch: line.branch, authorityReason: AUTHORITY_REASONS.has(line.authorityReason) ? line.authorityReason : "other",
         signStatus: status(line.signStatus), blobStatus: status(line.blobStatus), readFailedCause: line.readFailedCause }
-    : { branch: line.branch, authority: line.authority, ghlStatus: status(line.ghlStatus), ghlOutcome: line.ghlOutcome };
+    : { branch: line.branch, authority: line.authority, ghlStatus: status(line.ghlStatus), ghlBody: line.ghlBody };
   try { console.warn("[repair-approval-reader] evidence_unavailable", JSON.stringify(out)); } catch { /* logging never affects the result */ }
 }
 
@@ -1291,8 +1295,8 @@ export async function readRepairApproval(client: AuthorityClient, transport: Tar
   if (a1.kind === "absent" || a1.value.state === "IDLE") {
     if (!o) {
       logEvidenceUnavailable({ branch: "opportunity_unusable", authority: a1.kind === "absent" ? "absent" : "IDLE", ghlStatus: opp.status,
-        ghlOutcome: opp.status === null ? "no_http_status" : opp.status !== 200 ? "http_status_not_200"
-          : opp.json === null ? "body_null_or_unparsed" : !isPlainObject(opp.json) ? "body_not_object" : "no_opportunity_object" });
+        ghlBody: opp.json === null ? "body_null_or_unavailable" : !isPlainObject(opp.json) ? "body_not_plain_object"
+          : !isPlainObject(opp.json.opportunity) ? "opportunity_not_plain_object" : "opportunity_object_present" });
       return nv("evidence_unavailable");
     }
     const est = readExactlyOneField(o.customFields, t.fieldIds.repairEstimate, "number");
