@@ -948,8 +948,6 @@ async function main() {
       };
       const U = (signStatus, blobStatus, readFailedCause, authorityReason) => ({ branch: 'authority_unreadable', authorityReason, signStatus, blobStatus, readFailedCause });
       const G = (authority, ghlStatus, ghlBody) => ({ branch: 'opportunity_unusable', authority, ghlStatus, ghlBody });
-      const NO_IO_AFTER_UNREADABLE = (d) => d.sign === 1 && d.blobWrite === 0 && d.ghl === 0;
-      const ONE_OPP_GET = (d) => d.sign === 1 && d.blobGet <= 1 && d.blobWrite === 0 && d.ghl === 1 && d.oppGet === 1 && d.ghlWrite === 0;
       /* Bones 02 b0a4d86b: EXACT request counts for every U3 outcome (derived from readRepairApproval, not from a run): one
          strong read of the authority record (1 sign + 1 blob GET) and one Opportunity GET precede every state branch; only
          COMPLETED reads the note (1 GET) and, on success, re-reads the record (a2). No write, no retry, nothing else. */
@@ -966,11 +964,11 @@ async function main() {
       ]) {
         const fx = fixture(); await admit(fx);
         const { r, warns, d } = await read(fx, () => blobs.script([rule]));
-        check(`U1 ${label} -> one exact authority_unreadable line; response unchanged; 1 sign, ${blobGets} blob GET, 0 GHL, 0 writes`, JSON.stringify(r) === UNAVAILABLE && oneLine(warns, expected) && NO_IO_AFTER_UNREADABLE(d) && d.blobGet === blobGets, { r, warns, d, expected });
+        check(`U1 ${label} -> one exact authority_unreadable line; response unchanged; exactly 1 sign, ${blobGets} blob GET, 0 GHL requests, 0 writes`, JSON.stringify(r) === UNAVAILABLE && oneLine(warns, expected) && EXACT(d, { sign: 1, blobGet: blobGets }), { r, warns, d, expected });
       }
       { const fx = fixture();
         const { r, warns, d } = await read(fx, () => blobs.store.set(keyOf(fx.scope), { text: `{"${SENT}":true}`, etag: '"blob-u-invalid"' }));
-        check('U1 stored text not an authority record (sentinel inside) -> invalid_value; response unchanged; 1 sign, 1 blob GET, 0 GHL, 0 writes', JSON.stringify(r) === UNAVAILABLE && oneLine(warns, U(200, 200, null, 'invalid_value')) && NO_IO_AFTER_UNREADABLE(d) && d.blobGet === 1, { r, warns, d });
+        check('U1 stored text not an authority record (sentinel inside) -> invalid_value; response unchanged; exactly 1 sign, 1 blob GET, 0 GHL requests, 0 writes', JSON.stringify(r) === UNAVAILABLE && oneLine(warns, U(200, 200, null, 'invalid_value')) && EXACT(d, { sign: 1, blobGet: 1 }), { r, warns, d });
         blobs.store.delete(keyOf(fx.scope)); }
 
       // U2: authority absent / IDLE, the opportunity reply unusable -> one opportunity_unusable line: the observed status and,
@@ -990,14 +988,14 @@ async function main() {
       ]) {
         const fx = fixture();
         const { r, warns, d } = await read(fx, () => ghl.script([rule]));
-        check(`U2 absent + Opportunity GET ${label} -> one exact opportunity_unusable line; response unchanged; exactly 1 Opportunity GET, 0 writes`, JSON.stringify(r) === UNAVAILABLE && oneLine(warns, expected) && ONE_OPP_GET(d), { r, warns, d, expected });
+        check(`U2 absent + Opportunity GET ${label} -> one exact opportunity_unusable line; response unchanged; exactly 1 sign, 1 blob GET, 1 Opportunity GET, 0 writes`, JSON.stringify(r) === UNAVAILABLE && oneLine(warns, expected) && EXACT(d, ONE_READ), { r, warns, d, expected });
       }
       { const fx = fixture(); ghl.opps.delete(fx.opportunityId);
         const { r, warns, d } = await read(fx);
-        check('U2 absent + Opportunity GET 404 -> status 404 reported; response unchanged; 1 GET, 0 writes', JSON.stringify(r) === UNAVAILABLE && oneLine(warns, G('absent', 404, 'opportunity_not_plain_object')) && ONE_OPP_GET(d), { r, warns, d }); }
+        check('U2 absent + Opportunity GET 404 -> status 404 reported; response unchanged; exactly 1 sign, 1 blob GET, 1 Opportunity GET, 0 writes', JSON.stringify(r) === UNAVAILABLE && oneLine(warns, G('absent', 404, 'opportunity_not_plain_object')) && EXACT(d, ONE_READ), { r, warns, d }); }
       { const fx = fixture(); const a = await admit(fx); const ab = await M.abandonUndispatched(a.admission);
         const { r, warns, d } = await read(fx, () => ghl.script([{ kind: 'oppGet', status: 503 }]));
-        check('U2 IDLE + Opportunity GET 503 -> authority IDLE; response unchanged; 1 GET, 0 writes', ab.kind === 'released' && stored(fx.scope).state === 'IDLE' && JSON.stringify(r) === UNAVAILABLE && oneLine(warns, G('IDLE', 503, 'opportunity_not_plain_object')) && ONE_OPP_GET(d), { ab, r, warns, d }); }
+        check('U2 IDLE + Opportunity GET 503 -> authority IDLE; response unchanged; exactly 1 sign, 1 blob GET, 1 Opportunity GET, 0 writes', ab.kind === 'released' && stored(fx.scope).state === 'IDLE' && JSON.stringify(r) === UNAVAILABLE && oneLine(warns, G('IDLE', 503, 'opportunity_not_plain_object')) && EXACT(d, ONE_READ), { ab, r, warns, d }); }
 
       // U3: every other outcome returns its own result, writes nothing, and makes EXACTLY the requests below (Bones 02 b0a4d86b).
       { const fx = fixture();
