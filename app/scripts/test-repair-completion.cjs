@@ -27,7 +27,7 @@ const path = require('node:path');
 const APP = path.resolve(__dirname, '..');
 const TMP = path.join(APP, '.tmp-repair-completion-test');
 /** Literal count of check() executions below (loops expanded by hand); never back-filled from a run. */
-const FLOOR = 167; // +26 CAP-095 (U1 x6, U2 x12, U3 x6, U4, U5); // +1 R3-M1 (Bones R3 ACCEPT); // +6 B29 omitted customFields (B29a, B29b, B29c x2, B29d, B29e); 116 at 566001c; -10 N1-N4 (list contract retired); +28 r5.1 (G1 x2, A8b, A11 +9, A11m x4, A11 reader, B21b, P1/P1b/P2/P3 x2, G2 x2, G1b, G3 x2)
+const FLOOR = 169; // +28 CAP-095 (U1 x6, U2 x12, U3 x8 -- exact counts, Bones 02 b0a4d86b, U4, U5); // +1 R3-M1 (Bones R3 ACCEPT); // +6 B29 omitted customFields (B29a, B29b, B29c x2, B29d, B29e); 116 at 566001c; -10 N1-N4 (list contract retired); +28 r5.1 (G1 x2, A8b, A11 +9, A11m x4, A11 reader, B21b, P1/P1b/P2/P3 x2, G2 x2, G1b, G3 x2)
 let checks = 0;
 let failures = 0;
 function check(name, ok, detail) {
@@ -929,7 +929,7 @@ async function main() {
       const calls = [];   // every console.warn argument list captured in this section
       const capture = async (fn) => { const mine = []; const orig = console.warn; console.warn = (...a) => { mine.push(a); calls.push(a); }; try { const r = await fn(); return { r, warns: mine }; } finally { console.warn = orig; } };
       const counts = () => ({ sign: blobs.log.filter((e) => e.stage === 'sign').length, blobGet: blobs.log.filter((e) => e.stage === 'blob' && e.method === 'GET').length,
-        blobWrite: blobs.log.filter((e) => e.stage === 'blob' && e.method !== 'GET').length, ghl: ghl.log.length, oppGet: ghl.log.filter((e) => e.kind === 'oppGet').length,
+        blobWrite: blobs.log.filter((e) => e.stage === 'blob' && e.method !== 'GET').length, ghl: ghl.log.length, oppGet: ghl.log.filter((e) => e.kind === 'oppGet').length, noteGet: ghl.log.filter((e) => e.kind === 'noteGet').length,
         ghlWrite: ghl.log.filter((e) => e.kind === 'notePost' || e.kind === 'oppPut').length });
       const delta = (a, b) => Object.fromEntries(Object.keys(a).map((k) => [k, b[k] - a[k]]));
       const ids = [];
@@ -950,6 +950,11 @@ async function main() {
       const G = (authority, ghlStatus, ghlBody) => ({ branch: 'opportunity_unusable', authority, ghlStatus, ghlBody });
       const NO_IO_AFTER_UNREADABLE = (d) => d.sign === 1 && d.blobWrite === 0 && d.ghl === 0;
       const ONE_OPP_GET = (d) => d.sign === 1 && d.blobGet <= 1 && d.blobWrite === 0 && d.ghl === 1 && d.oppGet === 1 && d.ghlWrite === 0;
+      /* Bones 02 b0a4d86b: EXACT request counts for every U3 outcome (derived from readRepairApproval, not from a run): one
+         strong read of the authority record (1 sign + 1 blob GET) and one Opportunity GET precede every state branch; only
+         COMPLETED reads the note (1 GET) and, on success, re-reads the record (a2). No write, no retry, nothing else. */
+      const EXACT = (d, e) => Object.keys(d).every((k) => d[k] === (e[k] ?? 0));
+      const ONE_READ = { sign: 1, blobGet: 1, ghl: 1, oppGet: 1 };
 
       // U1: the authority record is unreadable -> one authority_unreadable line; ONE sign, at most one blob GET, NO GHL request, no write.
       for (const [label, rule, expected, blobGets] of [
@@ -994,29 +999,32 @@ async function main() {
         const { r, warns, d } = await read(fx, () => ghl.script([{ kind: 'oppGet', status: 503 }]));
         check('U2 IDLE + Opportunity GET 503 -> authority IDLE; response unchanged; 1 GET, 0 writes', ab.kind === 'released' && stored(fx.scope).state === 'IDLE' && JSON.stringify(r) === UNAVAILABLE && oneLine(warns, G('IDLE', 503, 'opportunity_not_plain_object')) && ONE_OPP_GET(d), { ab, r, warns, d }); }
 
-      // U3: every other outcome returns its own result and writes nothing.
+      // U3: every other outcome returns its own result, writes nothing, and makes EXACTLY the requests below (Bones 02 b0a4d86b).
       { const fx = fixture();
         const { r, warns, d } = await read(fx);
-        check('U3 absent + usable opportunity, no estimate -> none; no line; 1 GET, 0 writes', r.kind === 'none' && warns.length === 0 && ONE_OPP_GET(d), { r, warns, d }); }
+        check('U3 absent + usable opportunity, no estimate -> none; no line; exactly 1 sign, 1 blob GET, 1 Opportunity GET, 0 writes', r.kind === 'none' && warns.length === 0 && EXACT(d, ONE_READ), { r, warns, d }); }
       { const fx = fixture(18500, { customFields: [{ id: FIELDS.repairEstimate, fieldValue: 18500 }] });
-        const { r, warns } = await read(fx);
-        check('U3 absent + estimate only -> no_recorded_approval with its total; no line', r.kind === 'not_verified' && r.reason === 'no_recorded_approval' && r.total === 18500 && warns.length === 0, { r, warns }); }
+        const { r, warns, d } = await read(fx);
+        check('U3 absent + estimate only -> no_recorded_approval with its total; no line; exactly 1 sign, 1 blob GET, 1 Opportunity GET, 0 writes', r.kind === 'not_verified' && r.reason === 'no_recorded_approval' && r.total === 18500 && warns.length === 0 && EXACT(d, ONE_READ), { r, warns, d }); }
       { const fx = fixture(); await admit(fx);
-        const { r, warns } = await read(fx);
-        check('U3 still-owned ADMITTED -> saving; no line', r.kind === 'saving' && warns.length === 0, { r, warns }); }
+        const { r, warns, d } = await read(fx);
+        check('U3 still-owned ADMITTED -> saving; no line; exactly 1 sign, 1 blob GET, 1 Opportunity GET, 0 writes', r.kind === 'saving' && warns.length === 0 && EXACT(d, ONE_READ), { r, warns, d }); }
       { const fx = fixture(); await admit(fx);
-        const { r, warns } = await read(fx, null, expiredReader());
-        check('U3 expired ADMITTED -> needs_review; no line', r.kind === 'needs_review' && warns.length === 0, { r, warns }); }
+        const { r, warns, d } = await read(fx, null, expiredReader());
+        check('U3 expired ADMITTED -> needs_review; no line; exactly 1 sign, 1 blob GET, 1 Opportunity GET, 0 writes', r.kind === 'needs_review' && warns.length === 0 && EXACT(d, ONE_READ), { r, warns, d }); }
       { const fx = fixture(); const a = await admit(fx); await M.dispatchNote(a.admission, transport, fx.payload); await M.recordNote(a.admission);
-        const { r, warns } = await read(fx, null, expiredReader());
-        check('U3 expired NOTED -> pending_verification; no line', stored(fx.scope).state === 'NOTED' && r.kind === 'pending_verification' && warns.length === 0, { r, warns, s: stored(fx.scope).state }); }
+        const { r, warns, d } = await read(fx, null, expiredReader());
+        check('U3 expired NOTED -> pending_verification; no line; exactly 1 sign, 1 blob GET, 1 Opportunity GET, 0 writes', stored(fx.scope).state === 'NOTED' && r.kind === 'pending_verification' && warns.length === 0 && EXACT(d, ONE_READ), { r, warns, d, s: stored(fx.scope).state }); }
       { const fx = fixture(); const a = await toFieldsDefinite(fx); const v = await M.verifyRepairTarget(a.admission, fx.payload); const c = await M.closeVerified(v.token);
         const ok = await read(fx);
         const opp500 = await read(fx, () => ghl.script([{ kind: 'oppGet', status: 500 }]));
         const note404 = await read(fx, () => ghl.script([{ kind: 'noteGet', hide: true }]));
-        check('U3 COMPLETED -> checked, no line; COMPLETED + Opportunity 500 and COMPLETED + note 404 -> evidence_unavailable WITH the total and no line; 0 writes',
-          c.kind === 'committed' && ok.r.kind === 'checked' && ok.warns.length === 0
-          && [opp500, note404].every((x) => x.r.kind === 'not_verified' && x.r.reason === 'evidence_unavailable' && x.r.total === 18500 && x.warns.length === 0 && x.d.blobWrite === 0 && x.d.ghlWrite === 0), { ok, opp500, note404 }); }
+        check('U3 COMPLETED -> checked, no line; exactly 2 signs, 2 blob GETs (a1, a2), 1 Opportunity GET, 1 note GET, 0 writes',
+          c.kind === 'committed' && ok.r.kind === 'checked' && ok.warns.length === 0 && EXACT(ok.d, { sign: 2, blobGet: 2, ghl: 2, oppGet: 1, noteGet: 1 }), { ok });
+        check('U3 COMPLETED + Opportunity 500 -> evidence_unavailable WITH the total, no line; exactly 1 sign, 1 blob GET, 1 Opportunity GET, no note GET, 0 writes',
+          opp500.r.kind === 'not_verified' && opp500.r.reason === 'evidence_unavailable' && opp500.r.total === 18500 && opp500.warns.length === 0 && EXACT(opp500.d, ONE_READ), { opp500 });
+        check('U3 COMPLETED + note 404 -> evidence_unavailable WITH the total, no line; exactly 1 sign, 1 blob GET, 1 Opportunity GET, 1 note GET (no retry), 0 writes',
+          note404.r.kind === 'not_verified' && note404.r.reason === 'evidence_unavailable' && note404.r.total === 18500 && note404.warns.length === 0 && EXACT(note404.d, { ...ONE_READ, ghl: 2, noteGet: 1 }), { note404 }); }
 
       // U4: every captured argument list has the exact shape; no id, scope, key, site, token, amount or sentinel anywhere.
       const shapeOk = (a) => { if (a.length !== 2 || a[0] !== PREFIX) return false; let o; try { o = JSON.parse(a[1]); } catch { return false; }
